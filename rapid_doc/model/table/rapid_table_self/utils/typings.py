@@ -18,12 +18,13 @@ class EngineType(Enum):
     OPENVINO = "openvino"
 
 class ModelType(Enum):
+    TABLE_TRANSFORMER = "table_transformer"
+    LYNXTSR = "lynxtsr"
     SLANETPLUS = "slanet_plus"
-    SLANET1M = "slanet_1m"
     UNITABLE = "unitable"
     UNET = "unet" # 有线表格unet
     UNET_SLANET_PLUS = "unet_slanet_plus"  # 有线表格使用unet，无线表格使用slanet_plus
-    UNET_SLANET1M = "unet_slanet_1m"  # 有线表格使用unet，无线表格使用slanet_1m
+    UNET_TATR = "unet_tatr"  # 有线表格使用 UNet，无线表格使用 Table Transformer
     UNET_UNITABLE = "unet_unitable"  # 有线表格使用unet，无线表格使用unitable
     PADDLE_CLS = "paddle_cls" # paddle表格分类
     Q_CLS = "q_cls" # Qanything 表格分类
@@ -49,6 +50,9 @@ class RapidTableOutput:
     cell_bboxes: List[np.ndarray] = field(default_factory=list)
     logic_points: List[np.ndarray] = field(default_factory=list)
     elapse: float = 0.0
+    token_cells: List[Optional[dict]] = field(default_factory=list)
+    evidence_grids: List[Optional[tuple]] = field(default_factory=list)
+    verified_cell_splits: List[int] = field(default_factory=list)
 
     def vis(
         self,

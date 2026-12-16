@@ -2,7 +2,6 @@
 # @Author: SWHL
 # @Contact: liekkaskono@163.com
 import argparse
-import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -27,6 +26,7 @@ from .utils import (
 
 logger = Logger(logger_name=__name__).get_log()
 root_dir = Path(__file__).resolve().parent
+OCR_GRID_MODELS = (ModelType.TABLE_TRANSFORMER, ModelType.LYNXTSR)
 
 
 class RapidTable:
@@ -34,17 +34,19 @@ class RapidTable:
         if cfg is None:
             cfg = RapidTableInput()
 
+        if cfg.model_type == ModelType.TABLE_TRANSFORMER.value:
+            cfg.model_type = ModelType.TABLE_TRANSFORMER
+        elif cfg.model_type == ModelType.LYNXTSR.value:
+            cfg.model_type = ModelType.LYNXTSR
+
         if not cfg.model_dir_or_path and cfg.model_type is not None:
-            if cfg.model_type == ModelType.SLANET1M:
-                rapid_doc_dir = Path(os.path.abspath(__file__)).parent.parent.parent.parent
-                cfg.model_dir_or_path = os.path.join(rapid_doc_dir, 'resources', 'slanet-1m.onnx')
-            else:
-                cfg.model_dir_or_path = ModelProcessor.get_model_path(cfg.model_type)
+            cfg.model_dir_or_path = ModelProcessor.get_model_path(cfg.model_type)
 
         self.cfg = cfg
         self.table_structure = self._init_table_structer()
 
         self.ocr_engine = None
+        self.cross_cell_ocr = None
         if cfg.use_ocr:
             self.ocr_engine = self._init_ocr_engine(self.cfg.ocr_params)
 
@@ -62,6 +64,14 @@ class RapidTable:
         return rapidocr_.RapidOCR(params=params)
 
     def _init_table_structer(self):
+        if self.cfg.model_type == ModelType.LYNXTSR:
+            from .table_structure.lynxtsr import LynxTSRRecognition
+
+            return LynxTSRRecognition(asdict(self.cfg))
+        if self.cfg.model_type == ModelType.TABLE_TRANSFORMER:
+            from .table_structure.table_transformer import TableTransformerRecognition
+
+            return TableTransformerRecognition(asdict(self.cfg))
         if self.cfg.model_type == ModelType.UNITABLE:
             from .table_structure.unitable import UniTableStructure
 
@@ -81,6 +91,9 @@ class RapidTable:
         ocr_results: Optional[Tuple[np.ndarray, Tuple[str], Tuple[float]]] = None,
         batch_size: int = 1,
         tqdm_enable=False,
+        *,
+        collect_evidence=False,
+        protected_token_count=0,
     ) -> RapidTableOutput:
         s = time.perf_counter()
 
@@ -98,6 +111,7 @@ class RapidTable:
                 )
 
         results = RapidTableOutput()
+        token_cells = results.token_cells if collect_evidence else None
 
         total_nums = len(img_contents)
         for start_i in tqdm(range(0, total_nums, batch_size), desc="BatchRec", disable=not tqdm_enable):
@@ -105,15 +119,46 @@ class RapidTable:
 
             imgs = self._load_imgs(img_contents[start_i:end_i])
 
-            if self.cfg.model_type == ModelType.UNET:
-                pred_htmls, cell_bboxes, logic_points = self.table_structure(imgs, ocr_results[start_i:end_i])
+            if self.cfg.model_type in OCR_GRID_MODELS:
+                if ocr_results is None and not self.cfg.use_ocr:
+                    crop_ocr = [None] * len(imgs)
+                elif self.cfg.model_type == ModelType.LYNXTSR and ocr_results is not None:
+                    crop_ocr = ocr_results[start_i:end_i]
+                else:
+                    dt_boxes, rec_res = self.get_ocr_results(imgs, start_i, end_i, ocr_results)
+                    if len(dt_boxes) != len(imgs) or len(rec_res) != len(imgs):
+                        label = "LynxTSR" if self.cfg.model_type == ModelType.LYNXTSR else "Table Transformer"
+                        raise ValueError(f"{label} image/OCR batch length mismatch")
+                    crop_ocr = [
+                        None if boxes is None or len(boxes) == 0 else
+                        (np.asarray(boxes).reshape(-1, 2, 2),
+                         [item[0] for item in recs], [item[1] for item in recs])
+                        for boxes, recs in zip(dt_boxes, rec_res)
+                    ]
+                kwargs = {'token_cells': token_cells} if collect_evidence else {}
+                if self.cross_cell_ocr is not None:
+                    kwargs.update(cross_cell_ocr=self.cross_cell_ocr,
+                                  protected_token_count=protected_token_count)
+                pred_htmls, cell_bboxes, logic_points = self.table_structure(imgs, crop_ocr, **kwargs)
+            elif self.cfg.model_type == ModelType.UNET:
+                pred_htmls, cell_bboxes, logic_points = self.table_structure(
+                    imgs, ocr_results[start_i:end_i], token_cells=token_cells,
+                    evidence_grids=results.evidence_grids if collect_evidence else None,
+                    verified_cell_splits=results.verified_cell_splits,
+                    protected_token_count=protected_token_count,
+                )
             else:
                 pred_structures, cell_bboxes = self.table_structure(imgs)
                 logic_points = self.table_matcher.decode_logic_points(pred_structures)
 
                 dt_boxes, rec_res = self.get_ocr_results(imgs, start_i, end_i, ocr_results)
+                recovery = {}
+                if self.cross_cell_ocr is not None and self.cfg.model_type == ModelType.SLANETPLUS:
+                    recovery = dict(images=imgs, logic_points=logic_points, cross_cell_ocr=self.cross_cell_ocr,
+                                    protected_token_count=protected_token_count)
                 pred_htmls = self.table_matcher(
-                    pred_structures, cell_bboxes, dt_boxes, rec_res
+                    pred_structures, cell_bboxes, dt_boxes, rec_res, token_cells=token_cells,
+                    **recovery,
                 )
 
             results.imgs.extend(imgs)
@@ -150,6 +195,12 @@ class RapidTable:
 
             for img, ocr_result in zip(imgs, ocr_results_batch):
                 img_h, img_w = img.shape[:2]
+                if self.cfg.model_type in OCR_GRID_MODELS and (
+                    ocr_result is None or len(ocr_result[0]) == 0
+                ):
+                    batch_dt_boxes.append(None)
+                    batch_rec_res.append(None)
+                    continue
                 dt_boxes, rec_res = format_ocr_results(ocr_result, img_h, img_w)
                 batch_dt_boxes.append(dt_boxes)
                 batch_rec_res.append(rec_res)

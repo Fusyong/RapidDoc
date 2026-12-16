@@ -22,12 +22,16 @@ def default_download(mineru_models_dir, models_pkg, configs_pkg):
     model_map = read_yaml(default_models_yaml)
 
     for model_name, model_info in model_map.items():
-        if model_name in ['unitable']:
+        if isinstance(model_info.get('SHA256'), DictConfig):
             # multi_models
             model_root_dir = model_info["model_dir_or_path"]
-            save_model_dir = model_dir / Path(model_root_dir).name
+            save_model_dir = model_dir / model_info.get('cache_subdir', Path(model_root_dir).name)
             for file_name, sha256 in model_info["SHA256"].items():
                 save_path = save_model_dir / file_name
+                if model_name == "lynxtsr" and not save_path.exists():
+                    flat = model_dir / file_name
+                    if flat.is_file() and DownloadFile.check_file_sha256(flat, sha256):
+                        continue
 
                 download_params = DownloadFileInput(
                     file_url=f"{model_root_dir}/{file_name}",
@@ -75,59 +79,6 @@ def default_download(mineru_models_dir, models_pkg, configs_pkg):
             )
             DownloadFile.run(download_params)
 
-def ocr_download(mineru_models_dir, models_pkg, configs_pkg):
-    if mineru_models_dir:
-        model_dir = Path(mineru_models_dir)
-    else:
-        # 获取 models 模块的目录
-        model_dir = Path(models_pkg.__path__[0])
-    # 获取 configs 模块所在目录
-    configs_dir = Path(configs_pkg.__file__).parent
-    # 拼接 default_models.yaml 文件路径
-    default_models_yaml = configs_dir / "default_models.yaml"
-    model_map = read_yaml(default_models_yaml)
-
-    for engin_name, engin_info in model_map.items(): # model_info为onnxruntime层级
-        if engin_name in ['openvino', 'torch', 'fonts']:
-            if engin_name == 'fonts':
-                for lang, font_info in engin_info.items():
-                    font_path = font_info["path"]
-                    font_sha256 = font_info["SHA256"]
-
-                    font_save_model_path = (
-                            model_dir / Path(font_path).name
-                    )
-                    download_params = DownloadFileInput(
-                        file_url=font_path,
-                        sha256=font_sha256,
-                        save_path=font_save_model_path,
-                    )
-                    DownloadFile.run(download_params)
-            else:
-                for version, ocr_info in engin_info.items(): # ocr_info为PP-OCRv4层级
-                    for det, det_info in ocr_info.items(): # info为det层级
-                        for model_name, model_info in det_info.items():
-                            # 如果有字典文件，下载字典
-                            dict_download_url = model_info.get("dict_url")
-                            if dict_download_url:
-                                dict_path = (model_dir / Path(dict_download_url).name)
-                            if dict_download_url and not Path(dict_path).exists():
-                                DownloadFile.run(
-                                    DownloadFileInput(
-                                        file_url=dict_download_url,
-                                        sha256=None,
-                                        save_path=dict_path,
-                                    )
-                                )
-                            # 下载模型
-                            model_path = model_dir / Path(model_info["model_dir"]).name
-                            download_params = DownloadFileInput(
-                                file_url=model_info["model_dir"],
-                                sha256=model_info["SHA256"],
-                                save_path=model_path,
-                            )
-                            DownloadFile.run(download_params)
-
 def download_pipeline_models():
     """下载Pipeline模型"""
     try:
@@ -163,11 +114,7 @@ def download_pipeline_models():
             import rapid_doc.model.table.rapid_table_self as table_configs_pkg
             default_download(mineru_models_dir, table_models_pkg, table_configs_pkg)
 
-        # 下载OCR模型
-        logger.info('开始下载OCR模型...')
-        import rapidocr.models as ocr_models_pkg
-        import rapidocr as ocr_configs_pkg
-        ocr_download(mineru_models_dir, ocr_models_pkg, ocr_configs_pkg)
+        # OCR and table orientation weights are bundled in rapid_doc/resources.
         logger.info('所有模型下载完成: success download')
         return True
     except Exception as e:
@@ -175,7 +122,4 @@ def download_pipeline_models():
         return False
 
 if __name__ == '__main__':
-    os.environ['RAPID_MODELS_DIR'] = r'D:\CodeProjects\doc\RapidAI\models' #模型文件存储目录，如果不设置会默认下载到rapid_doc项目里面
-    os.environ["MINERU_DEVICE_MODE"] = "cpu" # cpu、cuda、npu、all（all只是用来下载）
-    success = download_pipeline_models()
-    sys.exit(0 if success else 1)
+    sys.exit(0 if download_pipeline_models() else 1)

@@ -17,13 +17,15 @@ class RapidLayout:
     def __init__(self, cfg: Optional[RapidLayoutInput] = None):
         if cfg is None:
             cfg = RapidLayoutInput()
+        if cfg.model_type == ModelType.DOCVORTEX_RULE:
+            raise ValueError("docvortex_rule requires PDF page data; use RapidDoc's layout_config")
 
         if not cfg.conf_thresh:
             if cfg.model_type == ModelType.PP_DOCLAYOUT_PLUS_L:
                 cfg.conf_thresh = PP_DOCLAYOUT_PLUS_L_Threshold
             elif cfg.model_type == ModelType.PP_DOCLAYOUTV2:
                 cfg.conf_thresh = PP_DOCLAYOUTV2_Threshold
-            elif cfg.model_type == ModelType.PP_DOCLAYOUTV3:
+            elif cfg.model_type in (ModelType.PP_DOCLAYOUTV3, ModelType.PP_DOCLAYOUTV4):
                 cfg.conf_thresh = 0.3
             elif cfg.model_type == ModelType.PP_DOCLAYOUT_L:
                 cfg.conf_thresh = PP_DOCLAYOUT_L_Threshold
@@ -39,7 +41,8 @@ class RapidLayout:
         self.load_img = LoadImage()
 
     def __call__(
-        self, img_contents: List[Union[str, np.ndarray, bytes, Path]], batch_size: int = 1, tqdm_enable=False
+        self, img_contents: List[Union[str, np.ndarray, bytes, Path]], batch_size: int = 1, tqdm_enable=False,
+        *, orient_pages=None,
     ) -> List[RapidLayoutOutput]:
 
         # 先读取所有图片
@@ -49,7 +52,8 @@ class RapidLayout:
             # 分批处理
             for i in range(0, len(img_contents), batch_size):
                 batch_imgs = img_contents[i:i + batch_size]
-                results = self.model_handler(batch_imgs)
+                batch_orient = None if orient_pages is None else orient_pages[i:i + batch_size]
+                results = self.model_handler(batch_imgs, batch_orient)
                 batch_results.extend(results)
                 pbar.update(len(batch_imgs))  # 用实际处理的数量更新进度条
 
@@ -63,8 +67,8 @@ def parse_args(arg_list: Optional[List[str]] = None):
         "-m",
         "--model_type",
         type=str,
-        default=ModelType.PP_DOCLAYOUT_L.value,
-        choices=[v.value for v in ModelType],
+        default=ModelType.PP_DOCLAYOUTV4.value,
+        choices=[v.value for v in ModelType if v != ModelType.DOCVORTEX_RULE],
         help="Support model type",
     )
     parser.add_argument(

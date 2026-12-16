@@ -22,7 +22,7 @@ class ModelProcessor:
 
     @classmethod
     def get_model_path(cls, model_type: ModelType) -> Union[str, Dict[str, str]]:
-        if model_type == ModelType.UNITABLE:
+        if model_type in (ModelType.UNITABLE, ModelType.LYNXTSR):
             return cls.get_multi_models_dict(model_type)
         return cls.get_single_model_path(model_type)
 
@@ -49,9 +49,17 @@ class ModelProcessor:
         results = {}
 
         model_root_dir = model_info["model_dir_or_path"]
-        save_model_dir = cls.DEFAULT_MODEL_DIR / Path(model_root_dir).name
+        save_model_dir = cls.DEFAULT_MODEL_DIR / model_info.get("cache_subdir", Path(model_root_dir).name)
         for file_name, sha256 in model_info["SHA256"].items():
+            key = Path(file_name).stem
             save_path = save_model_dir / file_name
+            if model_type == ModelType.LYNXTSR:
+                for candidate in (save_path, cls.DEFAULT_MODEL_DIR / file_name):
+                    if candidate.is_file() and DownloadFile.check_file_sha256(candidate, sha256):
+                        results[key] = str(candidate)
+                        break
+                if key in results:
+                    continue
 
             download_params = DownloadFileInput(
                 file_url=f"{model_root_dir}/{file_name}",
@@ -60,6 +68,8 @@ class ModelProcessor:
                 logger=cls.logger,
             )
             DownloadFile.run(download_params)
-            results[Path(file_name).stem] = str(save_path)
+            if model_type == ModelType.LYNXTSR and not DownloadFile.check_file_sha256(save_path, sha256):
+                raise ValueError(f"LynxTSR model checksum mismatch: {save_path}")
+            results[key] = str(save_path)
 
         return results

@@ -16,67 +16,16 @@ class DownloadFileInput:
     save_path: Union[str, Path]
     sha256: Optional[str] = None
 
-CPU_MODEL = [
-    # layout
-    "pp_doclayoutv3.onnx",
-    # formula
+# OCR and orientation models ship in the wheel. Other backends are opt-in.
+SHARED_MODELS = [
     "pp_formulanet_plus_m.onnx",
-    # ocr
-    # "ch_PP-OCRv5_rec_mobile.onnx",
-    # "ch_PP-OCRv5_det_mobile.onnx",
-    # "ch_PP-OCRv4_rec_mobile.onnx",
-    "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
-    # "ppocrv5_dict.txt",
-    "FZYTK.TTF",
-    # table
-    "paddle_cls.onnx",
-    "q_cls.onnx",
-    "unet.onnx",
-    "slanet-plus.onnx",
+    "lynxtsr/eyes_splitter.onnx",
+    "lynxtsr/head.onnx",
 ]
+CPU_MODEL = ["pp_doclayoutv4.onnx", *SHARED_MODELS]
+GPU_MODEL = CPU_MODEL
+NPU_MODEL = ["doclayout_yolo_docstructbench_imgsz1024.onnx", *SHARED_MODELS]
 
-GPU_MODEL = [
-    # layout
-    "pp_doclayoutv2.onnx",
-    # formula
-    "pp_formulanet_plus_m.pth",
-    "pp_formulanet_plus_m_inference.yml"
-    # ocr
-    "ch_PP-OCRv5_rec_mobile.pth",
-    "ch_PP-OCRv5_det_mobile.pth",
-    "ch_PP-OCRv4_rec_mobile.pth",
-    "ch_ptocr_mobile_v2.0_cls_mobile.pth",
-    "ppocrv5_dict.txt",
-    "FZYTK.TTF",
-    # table
-    "paddle_cls.onnx",
-    "q_cls.onnx",
-    "unet.onnx",
-    "slanet-plus.onnx",
-]
-
-NPU_MODEL = [
-    # layout
-    "pp_doclayoutv2.onnx",
-    "doclayout_yolo_docstructbench_imgsz1024.onnx",
-    # formula
-    "pp_formulanet_plus_m.pth",
-    "pp_formulanet_plus_m_inference.yml"
-    # ocr
-    "ch_PP-OCRv5_rec_mobile.pth",
-    "ch_PP-OCRv5_det_mobile.pth",
-    "ch_PP-OCRv4_rec_mobile.pth",
-    "ch_ptocr_mobile_v2.0_cls_mobile.pth",
-    "ppocrv5_dict.txt",
-    "FZYTK.TTF",
-    # table
-    "paddle_cls.onnx",
-    "q_cls.onnx",
-    "unet.onnx",
-    "slanet-plus.onnx",
-]
-
-device_mode = os.getenv("MINERU_DEVICE_MODE", "cpu")
 
 class DownloadFile:
     BLOCK_SIZE = 1024  # 1 KiB
@@ -84,12 +33,17 @@ class DownloadFile:
 
     @classmethod
     def run(cls, input_params: DownloadFileInput):
+        device_mode = (
+            os.getenv("RAPID_DOC_DEVICE_MODE", "").strip()
+            or os.getenv("MINERU_DEVICE_MODE", "").strip()
+            or "cpu"
+        )
         if device_mode.startswith('cuda'):
             default_model = GPU_MODEL
-        elif device_mode == 'npu':
+        elif device_mode.startswith('npu'):
             default_model = NPU_MODEL
         elif device_mode == 'all':
-            default_model = set(GPU_MODEL + CPU_MODEL)
+            default_model = set(CPU_MODEL + GPU_MODEL + NPU_MODEL)
         else:
             default_model = CPU_MODEL
         if not any(k in input_params.file_url for k in default_model):

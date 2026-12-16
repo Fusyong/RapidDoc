@@ -11,10 +11,12 @@ import numpy as np
 from loguru import logger
 from tqdm import tqdm
 
+from .layout_recovery import _has_foreground_ink
 from .model_init import AtomModelSingleton
 from .model_list import AtomicModel
 from ...model.table.utils import normalize_table_ocr_text
 from ...model.table.rule_table import build_rule_table, build_track_table
+from ...model.docvortex_adapter import recover_docvortex_table, use_docvortex_table_rules, use_docvortex_ocr_table_rules
 from ...utils.bbox_utils import normalize_to_int_bbox
 from ...utils.boxbase import rotate_table_image
 from ...utils.enum_class import CategoryId
@@ -30,10 +32,43 @@ from ...utils.span_pre_proc import (
 
 
 # =================================== OCR-det ===================================
+def _native_row_gaps(image, native_boxes, useful_list):
+    pad_x, pad_y, x0, y0, x1, y1, _, _ = useful_list
+    bands = sorted((min(p[1] for p in box), max(p[1] for p in box)) for box in native_boxes)
+    line_height = float(np.median([bottom - top for top, bottom in bands]))
+    if line_height <= 0:
+        return []
+    # 只检查高度足够容纳另一行的空档。同行内的缺字继续由原生文本负责。
+    end = pad_y + y1 - y0
+    cursor = pad_y
+    for top, bottom in (*bands, (end, end)):
+        top = min(top, end)
+        if top - cursor >= .8 * line_height and _has_foreground_ink(
+            image, (pad_x, cursor, pad_x + x1 - x0, top)
+        ):
+            return bands
+        cursor = max(cursor, bottom)
+    return []
+
+
+def _without_native_rows(boxes, native_bands):
+    missing = []
+    for box in boxes:
+        top, bottom = min(p[1] for p in box), max(p[1] for p in box)
+        if bottom > top and not any(
+            min(bottom, end) - max(top, start) > .2 * min(bottom - top, end - start)
+            for start, end in native_bands
+        ):
+            missing.append(box)
+    return missing
+
+
 def _extract_text_from_pdf(
         ocr_res_all_page: List[Dict],
         pdf_dict_list: List[Dict],
-        scale_list: List[float]
+        scale_list: List[float],
+        *,
+        recover_missing_rows=False,
 ):
     """从 PDF 中提取文本框"""
     ocr_res_grouped = {}
@@ -55,6 +90,17 @@ def _extract_text_from_pdf(
                     continue
 
                 for res in ocr_res_dict['ocr_res_list']:
+                    if res.get('native_text'):
+                        ocr_res_dict['layout_res'].append({
+                            'poly': res['poly'],
+                            'category_id': CategoryId.OcrText,
+                            'score': 1.0,
+                            'text': res['native_text'],
+                            'docvortex_native_text': True,
+                            'original_label': res.get('original_label'),
+                            'original_order': res.get('original_order'),
+                        })
+                        continue
                     new_image, useful_list = crop_img(
                         res, ocr_res_dict['np_img'], crop_paste_x=50, crop_paste_y=50
                     )
@@ -71,6 +117,10 @@ def _extract_text_from_pdf(
                     )
 
                     if ocr_res:
+                        if recover_missing_rows:
+                            native_bands = _native_row_gaps(bgr_image, ocr_res, useful_list)
+                            if native_bands:
+                                res['_native_ocr_bands'] = native_bands
                         ocr_result_list = get_ocr_result_list(
                             ocr_res, useful_list, ocr_res_dict['ocr_enable'],
                             bgr_image, ocr_res_dict['lang'],
@@ -118,9 +168,10 @@ def _run_ocr_det_batch(
     for ocr_res_dict in ocr_res_all_page:
         for res in ocr_res_dict['ocr_res_list']:
             ocr_enable = ocr_res_dict['ocr_enable']
+            native_bands = res.pop('_native_ocr_bands', [])
 
             if not ocr_res_dict['ocr_enable']:
-                if res.get('need_ocr_det'):
+                if res.get('need_ocr_det') or native_bands:
                     ocr_enable = True
                 elif use_det_mode == 'txt' or (use_det_mode != 'ocr' and not res.get('need_ocr_det')):
                     continue
@@ -144,7 +195,7 @@ def _run_ocr_det_batch(
 
             all_cropped_info.append((
                 bgr_image, det_image, useful_list, ocr_res_dict,
-                adjusted_mfdetrec_res, ocr_res_dict['lang'], res, ocr_enable
+                adjusted_mfdetrec_res, ocr_res_dict['lang'], res, ocr_enable, native_bands
             ))
 
     if not all_cropped_info:
@@ -192,7 +243,7 @@ def _run_ocr_det_batch(
             batch_results = ocr_model.det_batch_predict(batch_images, det_batch_size)
 
             for info, (dt_boxes, _) in zip(group_crops, batch_results):
-                bgr_image, _det_image, useful_list, ocr_res_dict, adjusted_mfdetrec_res, _lang, res, ocr_enable = info
+                bgr_image, _det_image, useful_list, ocr_res_dict, adjusted_mfdetrec_res, _lang, res, ocr_enable, native_bands = info
 
                 if dt_boxes is not None and len(dt_boxes) > 0:
                     dt_boxes_sorted = sorted_boxes(dt_boxes)
@@ -203,6 +254,8 @@ def _run_ocr_det_batch(
                         if dt_boxes_merged and adjusted_mfdetrec_res
                         else dt_boxes_merged
                     )
+                    if native_bands:
+                        dt_boxes_final = _without_native_rows(dt_boxes_final, native_bands)
 
                     if dt_boxes_final:
                         ocr_res = [box.tolist() if hasattr(box, 'tolist') else box for box in dt_boxes_final]
@@ -332,6 +385,141 @@ def _detect_table_text(
     return restored.tolist()
 
 
+def _recover_rotated_table_boxes(before, after, source_shape, angle):
+    """Replace a merged line only when the old boxes align with nearby columns."""
+    if not len(before) or not len(after):
+        return after
+    height, width = source_shape[:2]
+    x, y = np.asarray(before, dtype=np.float32).transpose(2, 0, 1)
+    if angle == "270":
+        projected = np.stack((height - 1 - y, x), axis=-1)[:, [3, 0, 1, 2]]
+    else:
+        projected = np.stack((y, width - 1 - x), axis=-1)[:, [1, 2, 3, 0]]
+    lo, hi = projected.min(axis=1), projected.max(axis=1)
+    centers = (lo + hi) / 2
+    sizes = hi - lo
+    recovered = []
+    for box in after:
+        left, top = np.min(box, axis=0)
+        right, bottom = np.max(box, axis=0)
+        w, h = right - left, bottom - top
+        if h <= 0 or w < 4 * h:
+            recovered.append(box)
+            continue
+        overlap_y = np.minimum(hi[:, 1], bottom) - np.maximum(lo[:, 1], top)
+        ids = np.flatnonzero(
+            (centers[:, 0] >= left) & (centers[:, 0] <= right)
+            & (overlap_y >= 0.65 * np.maximum(h, sizes[:, 1]))
+            & (sizes[:, 0] > 0) & (sizes[:, 0] <= w / 2)
+        )
+        ids = ids[np.argsort(centers[ids, 0])]
+        if (len(ids) < 3 or hi[ids[-1], 0] - lo[ids[0], 0] < 0.8 * w
+                or np.any(np.diff(centers[ids, 0]) < 0.7 * np.maximum(sizes[ids[:-1], 0], sizes[ids[1:], 0]))):
+            recovered.append(box)
+            continue
+        # Adjacent rows provide evidence that these are columns rather than
+        # fragments of a sentence in a single merged cell.
+        center_y = (top + bottom) / 2
+        dy = np.abs(centers[:, 1] - center_y)
+        peers = centers[(dy >= h) & (dy <= 4 * h), 0]
+        aligned = np.any(
+            np.abs(centers[ids, 0, None] - peers) <= 0.3 * sizes[ids, 0, None], axis=1,
+        )
+        if np.count_nonzero(aligned) >= 0.75 * len(ids):
+            recovered.extend(projected[ids].tolist())
+        else:
+            recovered.append(box)
+    return recovered
+
+
+def _verify_table_direction(ocr_model, image, boxes, model_label):
+    """Compare the same elongated text crops in both sideways directions."""
+    candidates = []
+    for box in boxes:
+        points = np.asarray(box, dtype=np.float32)
+        width = max(np.linalg.norm(points[0] - points[1]), np.linalg.norm(points[2] - points[3]))
+        height = max(np.linalg.norm(points[0] - points[3]), np.linalg.norm(points[1] - points[2]))
+        if width >= 2 and 1.4 * width <= height <= 10 * width:
+            candidates.append((height / width, points))
+    crops = [get_rotate_crop_image(image, points, rotate_ratio=1.4)
+             for _, points in sorted(candidates, key=lambda item: item[0], reverse=True)[:8]]
+    # get_rotate_crop_image rotates tall crops counterclockwise.
+    crops = [crop for crop in crops if crop.shape[1] > crop.shape[0]]
+    if len(crops) < 2:
+        return "0"
+    flipped = [cv2.rotate(crop, cv2.ROTATE_180) for crop in crops]
+    try:
+        results = ocr_model.ocr(crops + flipped, det=False)[0]
+    except Exception as exc:
+        logger.debug(f"Table orientation OCR verification skipped: {exc}")
+        return "0"
+
+    def evidence(result):
+        text, score = result[:2]
+        return score if sum(char.isalpha() for char in text) >= 2 else 0
+
+    left_votes = right_votes = 0
+    agreement = set()
+    conflict = False
+    for left, right in zip(results[:len(crops)], results[len(crops):]):
+        lscore, rscore = evidence(left), evidence(right)
+        left_votes += lscore >= .8 and lscore - rscore >= .2
+        right_votes += rscore >= .8 and rscore - lscore >= .2
+        # Compare the same pixels. A wrong orientation may change the text,
+        # so corroborate the classifier with distinct, confident OCR results.
+        preferred, opposite = (left, right) if model_label == "90" else (right, left)
+        preferred_text = "".join(preferred[0].split())
+        if sum(char.isalnum() for char in preferred_text) >= 3:
+            if preferred[1] >= .95 and preferred[1] - opposite[1] >= .15:
+                agreement.add(preferred_text)
+        conflict |= (
+            sum(char.isalnum() for char in opposite[0]) >= 3
+            and opposite[1] >= .95 and opposite[1] - preferred[1] >= .15
+        )
+    if left_votes >= 2 and not right_votes:
+        return "90"
+    if right_votes >= 2 and not left_votes:
+        return "270"
+    if len(agreement) >= 3 and not conflict and not (right_votes if model_label == "90" else left_votes):
+        return model_label
+    return "0"
+
+
+def _get_table_ocr_model(atom_model_manager, lang, ocr_config):
+    config = copy.deepcopy(ocr_config) if ocr_config is not None else None
+    if config is not None:
+        config.pop("custom_model", None)
+    return atom_model_manager.get_atom_model(
+        atom_model_name=AtomicModel.OCR,
+        det_db_box_thresh=0.5,
+        det_db_unclip_ratio=1.6,
+        lang=lang,
+        ocr_config=config,
+        enable_merge_det_boxes=False,
+    )
+
+
+def _probe_table_direction(table, page, scale, manager, ocr_model, table_config, masks):
+    """Shared direction probe; its boxes can be reused after formula inference."""
+    image = cv2.cvtColor(table['table_img'], cv2.COLOR_RGB2BGR)
+    det_image = _apply_mask_boxes_to_image(image, masks) if masks else image
+    boxes = _detect_table_text(
+        ocr_model, det_image, masks,
+        retry_padding=int(table_config.get('ocr_det_retry_padding', 8)),
+        retry_short_side=int(table_config.get('ocr_det_retry_short_side', 32)),
+    )
+    label, angles = '0', []
+    if page.get('rotate_label') not in ['90', '180', '270']:
+        label, angles = txt_most_angle_extract_table(page, table, scale=scale)
+    if not angles:
+        model = manager.get_atom_model(atom_model_name=AtomicModel.ImgOrientationCls)
+        label = model.predict(
+            image, boxes, table_mode=True,
+            verify_direction=lambda candidate: _verify_table_direction(ocr_model, image, boxes, candidate),
+        )
+    return boxes, label
+
+
 def _process_single_table(
         table_res_dict: Dict,
         page_dict: Dict,
@@ -344,12 +532,13 @@ def _process_single_table(
     # 表格配置
     table_force_ocr = table_config.get("force_ocr", False)
     skip_text_in_image = table_config.get("skip_text_in_image", True)
-    use_img2table = table_config.get("use_img2table", False)
+    ocr_rule_candidate = use_docvortex_ocr_table_rules(table_config)
     table_use_word_box = table_config.get("use_word_box", False)
     table_formula_enable = table_config.get("table_formula_enable", True)
     table_image_enable = table_config.get("table_image_enable", True)
     table_extract_original_image = table_config.get("extract_original_image", False)
     use_rule_table = table_config.get("use_rule_table", True)
+    rule_table_engine = table_config.get("rule_table_engine", "docvortex")
     rule_table_score_threshold = float(table_config.get("rule_table_score_threshold", 0.90))
     ocr_det_retry_padding = int(table_config.get("ocr_det_retry_padding", 8))
     ocr_det_retry_short_side = int(table_config.get("ocr_det_retry_short_side", 32))
@@ -365,18 +554,46 @@ def _process_single_table(
             useful_list, return_text=True
         )
 
-    # Resolve the configured model route before OCR. For combined models this
-    # classification is cached and reused if the native rule result falls
-    # back, avoiding the former second classification.
-    table_model = atom_model_manager.get_atom_model(
-        atom_model_name='table', lang=_lang, ocr_config=ocr_config,
-        table_config=table_config,
-    )
     table_class = None
     table_class_score = 1.0
     pdf_not_rotate = page_dict.get("rotate_label") not in ["90", "180", "270"]
+    if (
+        use_docvortex_table_rules(table_config) and not table_res_dict['ocr_enable']
+        and pdf_not_rotate and '_source_pdf_bytes' in page_dict
+    ):
+        poly = table_res_dict['table_res']['poly']
+        table_bbox = (poly[0] / scale, poly[1] / scale, poly[4] / scale, poly[5] / scale)
+        table_bbox_scaled = (poly[0], poly[1], poly[4], poly[5])
+        has_embedded_formula = any(
+            item.get('bbox') and _box_center_in(table_bbox_scaled, item['bbox'])
+            for item in table_res_dict['single_page_mfdetrec_res'] + table_res_dict['checkbox_res']
+        )
+        has_native_image = any(
+            img.get('bbox') and _boxes_overlap(table_bbox, img['bbox'])
+            for img in page_dict.get('ori_image_list', [])
+        )
+        if not has_embedded_formula and not has_native_image:
+            try:
+                native_result = recover_docvortex_table(page_dict, table_bbox)
+                if (native_result is not None and native_result.html.strip()
+                        and native_result.confidence >= rule_table_score_threshold):
+                    table_res_dict['table_res'].pop('layout_image_list', None)
+                    table_res_dict['table_res']['html'] = native_result.html
+                    table_res_dict['table_res']['rule_table_score'] = native_result.confidence
+                    table_res_dict['table_res']['table_parse_method'] = 'docvortex_native'
+                    return
+            except ImportError:
+                raise
+            except Exception as exc:
+                logger.warning(f'DocVortex table failed, fallback to model: {exc}')
+
+    # The model is initialized only after the native route declines this table.
+    table_model = None if ocr_rule_candidate else atom_model_manager.get_atom_model(
+        atom_model_name='table', lang=_lang, ocr_config=ocr_config,
+        table_config=table_config,
+    )
     native_rule_candidate = (
-        use_rule_table
+        use_rule_table and rule_table_engine == "legacy"
         and not table_force_ocr
         and not table_res_dict['ocr_enable']
         and pdf_not_rotate
@@ -414,47 +631,25 @@ def _process_single_table(
         except Exception as exc:
             logger.warning(f'PDFium rule table failed, fallback to model: {exc}')
 
-    ocr_config_clean = None
-    if ocr_config is not None:
-        ocr_config_clean = copy.deepcopy(ocr_config)
-        ocr_config_clean.pop("custom_model", None)
-    ocr_model = atom_model_manager.get_atom_model(
-        atom_model_name=AtomicModel.OCR,
-        det_db_box_thresh=0.5,
-        det_db_unclip_ratio=1.6,
-        lang=_lang,
-        ocr_config=ocr_config_clean,
-        enable_merge_det_boxes=False,
-    )
+    ocr_model = _get_table_ocr_model(atom_model_manager, _lang, ocr_config)
 
     # 获取表格文本框
     bgr_image = cv2.cvtColor(table_res_dict["table_img"], cv2.COLOR_RGB2BGR)
-    det_image = (
-        _apply_mask_boxes_to_image(bgr_image, adjusted_mfdetrec_res)
-        if adjusted_mfdetrec_res
-        else bgr_image
-    )
-    det_res = _detect_table_text(
-        ocr_model,
-        det_image,
-        adjusted_mfdetrec_res,
-        retry_padding=ocr_det_retry_padding,
-        retry_short_side=ocr_det_retry_short_side,
-    )
-
-    angles = []
-    rotate_label = "0"
-    if pdf_not_rotate:
-        # 检测文字旋转
-        rotate_label, angles = txt_most_angle_extract_table(page_dict, table_res_dict, scale=scale)
-    if not angles:
-        # 如果没有文本的角度，使用模型判断是否旋转
-        img_orientation_cls_model = atom_model_manager.get_atom_model(
-            atom_model_name=AtomicModel.ImgOrientationCls,
+    probe = table_res_dict.pop('_formula_direction_probe', None)
+    if probe is None:
+        probe = _probe_table_direction(
+            table_res_dict, page_dict, scale, atom_model_manager,
+            ocr_model, table_config, adjusted_mfdetrec_res,
         )
-        rotate_label = img_orientation_cls_model.predict(bgr_image, det_res)
+    det_res, rotate_label = probe
     if rotate_label in ["90", "270"]:
+        original_boxes = det_res
+        original_shape = bgr_image.shape
         rotate_table_image(table_res_dict, rotate_label)
+        from .table_formula import rotate_table_hint_boxes
+        adjusted_mfdetrec_res = rotate_table_hint_boxes(
+            adjusted_mfdetrec_res, original_shape, rotate_label
+        )
         # 旋转后的表格需要重新获取文本框
         bgr_image = cv2.cvtColor(table_res_dict["table_img"], cv2.COLOR_RGB2BGR)
         det_image = (
@@ -469,6 +664,8 @@ def _process_single_table(
             retry_padding=ocr_det_retry_padding,
             retry_short_side=ocr_det_retry_short_side,
         )
+        if original_boxes is not None and det_res is not None:
+            det_res = _recover_rotated_table_boxes(original_boxes, det_res, original_shape, rotate_label)
 
     ocr_result = []
 
@@ -490,6 +687,50 @@ def _process_single_table(
             page_dict, table_res_dict, scale, table_extract_original_image
         )
 
+    # Known formulas and embedded layout images remain on the model route even
+    # if their output flags are disabled. A full scanned-page image is not an
+    # embedded cell image, so ori_image_list alone is not an exclusion here.
+    known_formula = known_image = False
+    if ocr_rule_candidate:
+        poly = table_res_dict['table_res']['poly']
+        table_bbox_scaled = (poly[0], poly[1], poly[4], poly[5])
+        known_formula = any(
+            item.get('bbox') and _box_center_in(table_bbox_scaled, item['bbox'])
+            for item in table_res_dict['single_page_mfdetrec_res'] + table_res_dict['checkbox_res']
+        )
+        known_image = bool(table_res_dict['table_res'].get('layout_image_list'))
+    if ocr_rule_candidate and not (known_formula or known_image or adjusted_mfdetrec_res or fill_image_res):
+        from ...model.table.docvortex_ocr import recover_ocr_table, save_ocr_diagnostics
+
+        report = {}
+        try:
+            rule_result = recover_ocr_table(table_res_dict['table_img'], ocr_result, diagnostics=report)
+            if rule_result is not None and rule_result.html.strip() and rule_result.confidence >= rule_table_score_threshold:
+                table_res_dict['table_res'].pop('layout_image_list', None)
+                table_res_dict['table_res'].update(
+                    html=rule_result.html, rule_table_score=rule_result.confidence,
+                    table_parse_method='docvortex_ocr', rule_table_source=rule_result.source)
+                return
+            if rule_result is not None:
+                report.update(reason='below_rule_table_score_threshold', accepted=False)
+            logger.debug(f'DocVortex OCR table declined: {report.get("reason")}; fallback to model')
+        except Exception as exc:
+            report.update(reason='adapter_error', error=str(exc), accepted=False)
+            logger.warning(f'DocVortex OCR table failed, fallback to model: {exc}')
+        finally:
+            debug_dir = table_config.get('rule_table_debug_dir')
+            if debug_dir:
+                try:
+                    save_ocr_diagnostics(debug_dir, table_res_dict['table_img'], report)
+                except Exception as exc:
+                    logger.warning(f'DocVortex OCR diagnostic save failed: {exc}')
+
+    if table_model is None:
+        table_model = atom_model_manager.get_atom_model(
+            atom_model_name='table', lang=_lang, ocr_config=ocr_config,
+            table_config=table_config,
+        )
+
     table_res_dict['table_res'].pop('layout_image_list', None)
 
     predict_kwargs = {'skip_table_orientation': True}
@@ -498,17 +739,27 @@ def _process_single_table(
             table_class=table_class,
             table_class_score=table_class_score,
         )
+        if table_config.get('fallback_model_type') and pdf_not_rotate and page_dict.get('vector_lines'):
+            from rapid_doc.model.table.table_evidence import crop_vector_lines
+
+            predict_kwargs['vector_lines'] = crop_vector_lines(
+                page_dict['vector_lines'], useful_list, scale, rotate_label,
+            )
     html_code = table_model.predict(
         table_res_dict['table_img'], ocr_result,
         fill_image_res, adjusted_mfdetrec_res,
-        skip_text_in_image, use_img2table,
+        skip_text_in_image,
         **predict_kwargs,
     )
 
-    if html_code and '<table>' in html_code and '</table>' in html_code:
+    from rapid_doc.model.table.fallback import TextFallback
+    text_fallback = isinstance(html_code, TextFallback)
+    if text_fallback or html_code and '<table>' in html_code and '</table>' in html_code:
         start_index = html_code.find('<table>')
         end_index = html_code.rfind('</table>') + len('</table>')
-        table_res_dict['table_res']['html'] = html_code[start_index:end_index]
+        table_res_dict['table_res']['html'] = str(html_code) if text_fallback else html_code[start_index:end_index]
+        if text_fallback:
+            table_res_dict['table_res']['text_fallback'] = True
 
         # 保存公式和图片位置信息
         formula_boxes = [

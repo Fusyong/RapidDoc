@@ -1,12 +1,12 @@
 services:
   rapid-doc-server:
     container_name: rapid-doc-server
-    image: hzkitty/rapid-doc:0.9.9
+    image: hzkitty/rapid-doc:${RAPID_DOC_VERSION:-0.9.13}
     ports:
       - "8888:8888"
     environment:
       - TZ=${TIMEZONE:-UTC}
-      #- PADDLEOCRVL_VERSION=v1.6
+      #- PADDLEOCRVL_VERSION=v1.8
       #- PADDLEOCRVL_VL_REC_BACKEND=vllm-server
       #- PADDLEOCRVL_VL_VL_REC_SERVER_URL=http://localhost:8118/v1
     restart: always

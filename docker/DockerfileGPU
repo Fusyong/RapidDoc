@@ -1,24 +1,21 @@
-FROM docker.1ms.run/nvidia/cuda:12.4.1-devel-ubuntu22.04
+FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 
 ## Install libgl for opencv support & Noto fonts for Chinese characters && python
+# Ubuntu 22.04 already provides Python 3.10; no external PPA is needed.
 RUN sed -i 's|http://archive.ubuntu.com/ubuntu/|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g; s|http://ports.ubuntu.com/ubuntu-ports/|https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/|g' /etc/apt/sources.list && \
     apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && \
-    apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends software-properties-common curl wget gnupg ca-certificates && \
-    add-apt-repository ppa:deadsnakes/ppa -y && \
-    apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && \
     apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
+        curl \
+        ca-certificates \
         python3.10 \
         python3.10-distutils \
         python3-pip \
         libglib2.0-0 \
         libsm6 \
         libxext6 \
-        libxrender-dev \
-        libreoffice-writer \
-        libreoffice-calc \
-        libreoffice-impress \
+        libxrender1 \
         fonts-noto-core \
         fonts-noto-cjk \
         fontconfig \
@@ -39,13 +36,15 @@ ENV PIP_DEFAULT_TIMEOUT=300
 ENV PIP_RETRIES=10
 
 # 安装 Python 依赖
-RUN python3 -m pip install --upgrade pip setuptools wheel && \
+COPY rapid_doc/version.py /tmp/rapid_doc_version.py
+RUN version=$(python3 -c "import runpy; print(runpy.run_path('/tmp/rapid_doc_version.py')['__version__'])") && \
+    python3 -m pip install --upgrade pip setuptools wheel && \
     python3 -m pip install --no-cache-dir --prefer-binary \
-        --index-url https://mirrors.aliyun.com/pypi/simple \
-        'rapid-doc[gpu,api]==0.9.9' && \
-    python3 -m pip uninstall -y onnxruntime onnxruntime-gpu || true && \
+        --index-url https://pypi.org/simple \
+        "rapid-doc[gpu,api]==${version}" && \
+    python3 -m pip uninstall -y onnxruntime onnxruntime-gpu && \
     python3 -m pip install --no-cache-dir --prefer-binary --force-reinstall \
-        --index-url https://mirrors.aliyun.com/pypi/simple \
+        --index-url https://pypi.org/simple \
         'onnxruntime-gpu==1.23.0' && \
     python3 -m pip cache purge
 

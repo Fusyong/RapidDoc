@@ -8,10 +8,11 @@ import math
 from typing import List, Tuple, Dict
 
 from rapid_doc.utils.boxbase import (
-    bbox_relative_pos, calculate_iou, bbox_distance, get_minbox_if_overlap_by_ratio
+    bbox_relative_pos, calculate_iou, bbox_distance, get_minbox_if_overlap_by_ratio,
+    calculate_overlap_area_in_bbox1_area_ratio,
 )
 from rapid_doc.utils.enum_class import CategoryId, ContentType
-from rapid_doc.utils.magic_model_utils import tie_up_category_by_distance_v3, reduct_overlap
+from rapid_doc.utils.magic_model_utils import _column_owner, tie_up_category_by_distance_v3, reduct_overlap
 
 
 class MagicModel:
@@ -31,6 +32,9 @@ class MagicModel:
         """
         self.__page_model_info = page_model_info
         self.__scale = scale
+        self.__group_media_annotations = not page_model_info.get('page_info', {}).get(
+            '_layout_preserve_v4_regions', False
+        )
         
         # 预处理步骤
         self.__fix_axis()
@@ -38,6 +42,37 @@ class MagicModel:
         self.__fix_by_remove_high_iou_and_low_confidence()
         self.__fix_footnote()
         self.__fix_by_remove_overlap_image_table_body()
+        if self.__group_media_annotations:
+            self.__assign_media_annotations()
+
+    def __assign_media_annotations(self):
+        dets = self.__page_model_info['layout_dets']
+        media = [d for d in dets if d['category_id'] in (CategoryId.ImageBody, CategoryId.TableBody)]
+        for det in dets:
+            label = det.get('original_label')
+            if det['category_id'] != CategoryId.Text or label not in ('figure_title', 'vision_footnote'):
+                continue
+            owner = _column_owner(media, det['bbox'])
+            if owner is None:
+                continue
+            body = media[owner]
+            image = body['category_id'] == CategoryId.ImageBody
+            if label == 'figure_title':
+                det['category_id'] = CategoryId.ImageCaption if image else CategoryId.TableCaption
+            elif det['bbox'][1] >= body['bbox'][3]:
+                det['category_id'] = CategoryId.ImageFootnote if image else CategoryId.TableFootnote
+        # Without a matching body the grouping stage would drop the annotation.
+        kinds = {d['category_id'] for d in dets}
+        parents = {
+            CategoryId.ImageCaption: CategoryId.ImageBody,
+            CategoryId.ImageFootnote: CategoryId.ImageBody,
+            CategoryId.TableCaption: CategoryId.TableBody,
+            CategoryId.TableFootnote: CategoryId.TableBody,
+        }
+        for det in dets:
+            parent = parents.get(det['category_id'])
+            if parent is not None and parent not in kinds:
+                det['category_id'] = CategoryId.Text
     
     def __fix_axis(self):
         """转换坐标系统：poly/polygon_points 从图像像素 → 页面坐标（与 bbox 一致）"""
@@ -253,7 +288,9 @@ class MagicModel:
                 if x['category_id'] == object_category_id
             ])
         
-        return tie_up_category_by_distance_v3(get_subjects, get_objects)
+        return tie_up_category_by_distance_v3(
+            get_subjects, get_objects, prefer_same_column=self.__group_media_annotations
+        )
     
     def get_imgs(self) -> List[Dict]:
         """获取图像区块"""
@@ -337,6 +374,8 @@ class MagicModel:
         """
         all_spans = []
         layout_dets = self.__page_model_info['layout_dets']
+        native_text_regions = {item['original_order']: item['bbox'] for item in layout_dets
+                               if item.get('native_text_region') and item.get('original_order') is not None}
         
         allow_category_ids = [
             CategoryId.ImageBody,
@@ -354,7 +393,7 @@ class MagicModel:
                 continue
             
             # 跳过 VL OCR 结果，由 get_vl_ocr_spans 单独处理
-            if layout_det.get('vl_ocr'):
+            if layout_det.get('vl_ocr') or layout_det.get('unassigned_text'):
                 continue
             
             span = {
@@ -367,6 +406,8 @@ class MagicModel:
             
             if category_id == CategoryId.ImageBody:
                 span['type'] = ContentType.IMAGE
+                if layout_det.get('image_text'):
+                    span['image_text'] = layout_det['image_text']
                 if 'seal' == layout_det.get("original_label"):
                     span['content'] = layout_det.get('text')
             elif category_id == CategoryId.TableBody:
@@ -377,6 +418,8 @@ class MagicModel:
                     span['latex'] = latex
                 elif html:
                     span['html'] = html
+                    if layout_det.get('text_fallback'):
+                        span['text_fallback'] = True
                     if layout_det.get('latex_boxes'):
                         span['latex_boxes'] = layout_det.get('latex_boxes')
                     elif layout_det.get('img_boxes'):
@@ -389,12 +432,29 @@ class MagicModel:
             elif category_id in [CategoryId.InterlineEquation_Layout, CategoryId.InterlineEquation_YOLO]:
                 span['content'] = layout_det.get('latex') or ''
                 span['type'] = ContentType.INTERLINE_EQUATION
+                if layout_det.get('separate_display_formula'):
+                    span['separate_display_formula'] = True
             elif category_id == CategoryId.CheckBox:
                 span['content'] = layout_det.get('checkbox') or ''
                 span['type'] = ContentType.CHECKBOX
             elif category_id == CategoryId.OcrText:
                 span['content'] = layout_det['text']
                 span['type'] = ContentType.TEXT
+                if layout_det.get('layout_recovered_text'):
+                    span['layout_recovered_text'] = True
+                native_bbox = native_text_regions.get(layout_det.get('original_order'))
+                if native_bbox is not None:
+                    span['native_text_region'] = True
+                    # OCR detection can expand into crop padding, surrounding a
+                    # tight native region. Constrain that oversized result to
+                    # its known owner before area-based filtering/assignment.
+                    if (calculate_overlap_area_in_bbox1_area_ratio(span['bbox'], native_bbox) <= 0.5
+                            and calculate_overlap_area_in_bbox1_area_ratio(native_bbox, span['bbox']) > 0.5):
+                        x0, y0, x1, y1 = span['bbox']
+                        span['bbox'] = [max(x0, native_bbox[0]), max(y0, native_bbox[1]),
+                                        min(x1, native_bbox[2]), min(y1, native_bbox[3])]
+                if layout_det.get('docvortex_native_text'):
+                    span['docvortex_native_text'] = True
             
             all_spans.append(span)
         

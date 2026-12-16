@@ -22,11 +22,10 @@ from rapid_doc.utils.pdf_page_id import get_end_page_id
 
 pdf_suffixes = ["pdf"]
 image_suffixes = ["png", "jpeg", "jp2", "webp", "gif", "bmp", "jpg", "tiff"]
-docx_suffixes = ["docx"]
-pptx_suffixes = ["pptx"]
-xlsx_suffixes = ["xlsx", "xlsm"]
+docx_suffixes = ["doc", "docx"]
+pptx_suffixes = ["ppt", "pptx"]
+xlsx_suffixes = ["xls", "xlsx", "xlsm"]
 office_suffixes = docx_suffixes + pptx_suffixes + xlsx_suffixes
-old_office_suffixes = ["doc", "ppt", "xls"]
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -55,16 +54,26 @@ def prepare_env(output_dir, pdf_file_name, parse_method):
     os.makedirs(local_md_dir, exist_ok=True)
     return local_image_dir, local_md_dir
 
+def _pdf_subset(output_bytes, metadata, page_indices):
+    subset = {}
+    if metadata.get("original_image") is not None:
+        subset["original_image"] = metadata["original_image"]
+    if "page_strategies" in metadata:
+        subset["page_strategies"] = tuple(metadata["page_strategies"][i] for i in page_indices)
+    return dict(subset, pdf_bytes=output_bytes) if subset else output_bytes
+
+
 def convert_pdf_bytes_to_bytes_by_pypdfium2(pdf_bytes, start_page_id=0, end_page_id=None):
-    original_image = None
-    if isinstance(pdf_bytes, dict):
-        original_image = pdf_bytes.get("original_image")
-        pdf_bytes = pdf_bytes["pdf_bytes"]
+    metadata = pdf_bytes if isinstance(pdf_bytes, dict) else {}
+    pdf_bytes = metadata.get("pdf_bytes", pdf_bytes)
+    strategies = metadata.get("page_strategies")
     pdf = None
     output_pdf = None
     try:
         with PyPDFium2Parser.lock:
             pdf = pdfium.PdfDocument(pdf_bytes)
+            if strategies is not None and len(strategies) != len(pdf):
+                raise ValueError("Pagination mapping count differs from the PDF page count")
             output_pdf = pdfium.PdfDocument.new()
             end_page_id = get_end_page_id(end_page_id, len(pdf))
 
@@ -82,20 +91,17 @@ def convert_pdf_bytes_to_bytes_by_pypdfium2(pdf_bytes, start_page_id=0, end_page
             output_bytes = output_buffer.getvalue()
 
     except Exception as e:
+        if strategies is not None:
+            raise
         logger.warning(f"Error in converting PDF bytes: {e}, Using original PDF bytes.")
         output_bytes = pdf_bytes
-
-    with PyPDFium2Parser.lock:
-        if pdf is not None:
-            pdf.close()  # 关闭原PDF文档以释放资源
-        if output_pdf is not None:
-            output_pdf.close()  # 关闭新PDF文档以释放资源
-    if original_image is not None:
-        return {
-            "pdf_bytes": output_bytes,
-            "original_image": original_image,
-        }
-    return output_bytes
+    finally:
+        with PyPDFium2Parser.lock:
+            if output_pdf is not None:
+                output_pdf.close()
+            if pdf is not None:
+                pdf.close()
+    return _pdf_subset(output_bytes, metadata, page_indices if strategies is not None else ())
 
 def convert_pdf_to_bytes_by_pypdfium2(
     pdf_bytes,
@@ -103,10 +109,9 @@ def convert_pdf_to_bytes_by_pypdfium2(
     end_page_id=None,
     pdf_pages_batch=0,
 ):
-    original_image = None
-    if isinstance(pdf_bytes, dict):
-        original_image = pdf_bytes.get("original_image")
-        pdf_bytes = pdf_bytes["pdf_bytes"]
+    metadata = pdf_bytes if isinstance(pdf_bytes, dict) else {}
+    pdf_bytes = metadata.get("pdf_bytes", pdf_bytes)
+    strategies = metadata.get("page_strategies")
     pdf = None
     output_pdf = None
     file_end = False
@@ -115,6 +120,8 @@ def convert_pdf_to_bytes_by_pypdfium2(
         output_pdf = pdfium.PdfDocument.new()
         with PyPDFium2Parser.lock:
             total_pages = len(pdf)
+            if strategies is not None and len(strategies) != total_pages:
+                raise ValueError("Pagination mapping count differs from the PDF page count")
 
             if total_pages == 0:
                 return b"", True
@@ -134,11 +141,13 @@ def convert_pdf_to_bytes_by_pypdfium2(
             elif end_page_id == total_pages - 1:
                 file_end = True
 
-            # 逐页导入，失败则跳过
-            for page_index in range(start_page_id, end_page_id + 1):
+            page_indices = range(start_page_id, end_page_id + 1)
+            for page_index in page_indices:
                 try:
                     output_pdf.import_pages(pdf, pages=[page_index])
                 except Exception as page_error:
+                    if strategies is not None:
+                        raise
                     logger.warning(f"Failed to import page {page_index}: {page_error}, skipping this page.")
                     continue
 
@@ -147,6 +156,8 @@ def convert_pdf_to_bytes_by_pypdfium2(
             output_bytes = output_buffer.getvalue()
 
     except Exception as e:
+        if strategies is not None:
+            raise
         logger.warning(f"Error in converting PDF bytes: {e}, using original PDF bytes.")
         output_bytes = b""
         file_end = True
@@ -157,12 +168,7 @@ def convert_pdf_to_bytes_by_pypdfium2(
                 pdf.close()  # 关闭原PDF文档以释放资源
             if output_pdf is not None:
                 output_pdf.close()  # 关闭新PDF文档以释放资源
-    if original_image is not None:
-        return {
-            "pdf_bytes": output_bytes,
-            "original_image": original_image,
-        }, file_end
-    return output_bytes, file_end
+    return _pdf_subset(output_bytes, metadata, page_indices if strategies is not None else ()), file_end
 
 #=============================================app.py相关调用=============================================
 def _prepare_pdf_bytes(pdf_bytes_list, start_page_id, end_page_id):
@@ -287,6 +293,7 @@ def _process_pipeline(
 ):
     """处理pipeline后端逻辑"""
     from rapid_doc.backend.pipeline.model_json_to_middle_json import result_to_middle_json as pipeline_result_to_middle_json
+    from rapid_doc.backend.pipeline.page_orientation import restore_model_coordinates
     from rapid_doc.backend.pipeline.pipeline_analyze import doc_analyze as pipeline_doc_analyze
 
     local_image_dirs = []
@@ -317,14 +324,18 @@ def _process_pipeline(
                 formula_enable=p_formula_enable, table_enable=p_table_enable,
                 layout_config=layout_config, ocr_config=ocr_config, formula_config=formula_config,
                 table_config=table_config, checkbox_config=checkbox_config,
-                start_page_id=tmp_start_page_id, end_page_id=None, pdf_pages_batch=pdf_pages_batch
+                start_page_id=tmp_start_page_id, end_page_id=None, pdf_pages_batch=pdf_pages_batch,
+                image_config=image_config,
             )
         )
 
         for active_idx, model_list in enumerate(infer_results):
             original_idx = active_indexes[active_idx]
             if f_dump_model_output:
-                model_json_list[original_idx].extend(copy.deepcopy(model_list))
+                output_models = copy.deepcopy(model_list)
+                for model_page in output_models:
+                    restore_model_coordinates(model_page)
+                model_json_list[original_idx].extend(output_models)
 
             tmp_middle_json = pipeline_result_to_middle_json(
                 model_list, all_image_lists[active_idx], all_pdf_docs[active_idx], image_writers[original_idx],

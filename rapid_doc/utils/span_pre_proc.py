@@ -17,6 +17,27 @@ from rapid_doc.utils.pdf_image_tools import get_crop_np_img
 from rapid_doc.utils.pdf_text_tool import get_page
 
 
+_STANDARD_TEXT_ROTATIONS_DEGREES = (0.0, 90.0, 180.0, 270.0)
+_ROTATION_TOLERANCE_DEGREES = 0.1
+
+
+def _is_supported_rotation(rotation) -> bool:
+    """Return whether a pdftext radian angle is an orthogonal text direction."""
+    try:
+        rotation_radians = float(rotation or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(rotation_radians):
+        return False
+
+    rotation_degrees = math.degrees(rotation_radians) % 360.0
+    return any(
+        abs((rotation_degrees - angle + 180.0) % 360.0 - 180.0)
+        < _ROTATION_TOLERANCE_DEGREES
+        for angle in _STANDARD_TEXT_ROTATIONS_DEGREES
+    )
+
+
 def remove_outside_spans(spans, all_bboxes, all_discarded_blocks):
     def get_block_bboxes(blocks, block_type_list):
         return [block[0:4] for block in blocks if block[7] in block_type_list]
@@ -59,6 +80,19 @@ def remove_outside_spans(spans, all_bboxes, all_discarded_blocks):
     return new_spans
 
 
+def _recovered_duplicate(span1, span2):
+    for candidate, existing in ((span1, span2), (span2, span1)):
+        if (candidate.get("layout_recovered_text")
+                and not existing.get("layout_recovered_text")
+                and existing["type"] in (
+                    ContentType.TEXT, ContentType.INLINE_EQUATION, ContentType.INTERLINE_EQUATION,
+                )
+                and existing.get("content")
+                and get_minbox_if_overlap_by_ratio(candidate["bbox"], existing["bbox"], 0.65) is not None):
+            return candidate
+    return None
+
+
 def remove_overlaps_low_confidence_spans(spans):
     dropped_spans = []
     #  删除重叠spans中置信度低的的那些
@@ -69,6 +103,10 @@ def remove_overlaps_low_confidence_spans(spans):
                 if span1 in dropped_spans or span2 in dropped_spans:
                     continue
                 else:
+                    recovered = _recovered_duplicate(span1, span2)
+                    if recovered is not None:
+                        dropped_spans.append(recovered)
+                        continue
                     if calculate_iou(span1['bbox'], span2['bbox']) > 0.9:
                         if span1['score'] < span2['score']:
                             span_need_remove = span1
@@ -87,8 +125,13 @@ def remove_overlaps_low_confidence_spans(spans):
     return spans, dropped_spans
 
 
-def remove_overlaps_min_spans(spans):
+def remove_overlaps_min_spans(spans, *, blocks=(), page_area=None):
     dropped_spans = []
+    text_blocks = {
+        block[11]: block[:4]
+        for block in blocks
+        if block[7] in (BlockType.TEXT, BlockType.TITLE) and block[11] is not None
+    }
     # 删除重叠 spans 中较小的那些
     for span1 in spans:
         for span2 in spans:
@@ -97,6 +140,23 @@ def remove_overlaps_min_spans(spans):
                 if span1 in dropped_spans or span2 in dropped_spans:
                     continue
                 else:
+                    recovered = _recovered_duplicate(span1, span2)
+                    if recovered is not None:
+                        dropped_spans.append(recovered)
+                        continue
+                    if ({span1['type'], span2['type']} == {ContentType.IMAGE, ContentType.TEXT}
+                            and any(s['type'] == ContentType.TEXT and s.get('native_text_region') for s in (span1, span2))):
+                        # A separately owned native foreground is not a duplicate
+                        # of the background image behind it.
+                        continue
+                    if any(
+                        text.get('layout_recovered_text')
+                        and (background['type'] == ContentType.IMAGE
+                             or (background['type'] == ContentType.TABLE
+                                 and not (background.get('html') or background.get('latex'))))
+                        for text, background in ((span1, span2), (span2, span1))
+                    ):
+                        continue
                     overlap_box = get_minbox_if_overlap_by_ratio(
                         span1['bbox'], span2['bbox'], 0.65
                     )
@@ -105,11 +165,21 @@ def remove_overlaps_min_spans(spans):
                         if span1.get("original_label") == "seal" or span2.get("original_label") == "seal":
                             continue
 
+                        smaller, larger = (span1, span2) if span1['bbox'] == overlap_box else (span2, span1)
+                        if (page_area is not None and smaller['type'] == ContentType.TEXT
+                                and smaller.get('content') and larger['type'] == ContentType.IMAGE):
+                            left, top, right, bottom = larger['bbox']
+                            owner = text_blocks.get(smaller.get('original_order'))
+                            # The OCR came from its own layout block on top of a large image.
+                            if ((right - left) * (bottom - top) >= 0.5 * page_area
+                                    and owner is not None
+                                    and calculate_overlap_area_in_bbox1_area_ratio(smaller['bbox'], owner) > 0.5):
+                                continue
+
                         span_need_remove = next(
                             (span for span in spans if span['bbox'] == overlap_box),
                             None
                         )
-
                         # 如果待删除的是 seal，也不要删除
                         if (
                             span_need_remove is not None
@@ -146,8 +216,8 @@ def txt_spans_bbox_extract(page_dict, input_res, mfd_res, scale, useful_list):
     page_text_span = []
     for block in page_dict['blocks']:
         for line in block['lines']:
-            if 0 < abs(line['rotation']) < 90:
-                # 旋转角度在0-90度之间的行，直接跳过
+            if not _is_supported_rotation(line.get('rotation', 0.0)):
+                # 跳过非 0/90/180/270 度的斜向文字。
                 continue
             for span in line['spans']:
                 bbox = span['bbox'].bbox  # 获取坐标框
@@ -181,17 +251,33 @@ def txt_most_angle_extract_table(page_dict, table_res_dict, scale):
     input_res = table_res_dict['table_res']
     poly = input_res['poly']
     input_res_bbox = [poly[0]/scale, poly[1]/scale, poly[4]/scale, poly[5]/scale]
+    try:
+        page_rotation = float(page_dict.get('rotation', 0) or 0)
+    except (TypeError, ValueError):
+        page_rotation = 0.0
+    if not math.isfinite(page_rotation):
+        page_rotation = 0.0
+    page_rotation %= 360.0
+
     angles = []  # 所有行的旋转角度
     page_text_span = []
     for block in page_dict['blocks']:
         for line in block['lines']:
-            # if 0 < abs(line['rotation']) < 90:
-            #     # 旋转角度在0-90度之间的行，直接跳过
-            #     continue
-            angle_deg = int(round(line['rotation'] * 180 / math.pi)) % 360
+            try:
+                line_rotation = float(line.get('rotation', 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(line_rotation):
+                continue
+
+            # pdftext 返回字符在 PDF 原始坐标系中的弧度方向；渲染图片已应用
+            # 页面 /Rotate，因此表格方向必须使用二者叠加后的视觉角度。
+            angle_deg = int(round(math.degrees(line_rotation) + page_rotation)) % 360
             for span in line['spans']:
                 bbox = span['bbox'].bbox  # 获取坐标框
                 text = span['text']  # 获取文字内容
+                if not text or not text.strip():
+                    continue
                 if calculate_text_in_span(bbox, input_res_bbox, text):
                     angles.append(angle_deg)
                     page_text_span.append(span)
@@ -278,8 +364,8 @@ def txt_spans_extract(pdf_page_or_dict, spans, input_img, scale, all_bboxes, all
     page_all_lines = []
     for block in page_dict['blocks']:
         for line in block['lines']:
-            if 0 < abs(line['rotation']) < 90:
-                # 旋转角度在0-90度之间的行，直接跳过
+            if not _is_supported_rotation(line.get('rotation', 0.0)):
+                # 跳过非 0/90/180/270 度的斜向文字。
                 continue
             page_all_lines.append(line)
             for span in line['spans']:
@@ -290,6 +376,8 @@ def txt_spans_extract(pdf_page_or_dict, spans, input_img, scale, all_bboxes, all
     span_height_list = []
     for span in spans:
         if span['type'] in [ContentType.TEXT]:
+            if span.get('docvortex_native_text'):
+                continue
             span_height = span['bbox'][3] - span['bbox'][1]
             span['height'] = span_height
             span['width'] = span['bbox'][2] - span['bbox'][0]
@@ -305,6 +393,8 @@ def txt_spans_extract(pdf_page_or_dict, spans, input_img, scale, all_bboxes, all
     vertical_spans = []
     for span in spans:
         if span['type'] in [ContentType.TEXT]:
+            if span.get('docvortex_native_text'):
+                continue
             for block in all_bboxes + all_discarded_blocks:
                 if block[7] in [BlockType.IMAGE_BODY, BlockType.TABLE_BODY, BlockType.INTERLINE_EQUATION]:
                     continue
@@ -344,19 +434,25 @@ def txt_spans_extract(pdf_page_or_dict, spans, input_img, scale, all_bboxes, all
     if len(need_ocr_spans) > 0:
 
         for span in need_ocr_spans:
+            repair = span.pop("_repair_native", False)
             # 对span的bbox截图再ocr
             span_pil_img = get_crop_np_img(span['bbox'], input_img, scale)
             if span_pil_img is None or span_pil_img.size == 0:
-                spans.remove(span)
+                if not repair:
+                    spans.remove(span)
                 continue
             span_img = cv2.cvtColor(span_pil_img, cv2.COLOR_RGB2BGR)
             # 计算span的对比度，低于0.17的span不进行ocr，等于0.17的临界框保留给后置OCR。
             if calculate_contrast(span_img, img_mode='bgr') < 0.17:
-                spans.remove(span)
+                if not repair:
+                    spans.remove(span)
                 continue
 
-            span['content'] = ''
-            span['score'] = 1.0
+            if repair:
+                span['_repair_native'] = True
+            else:
+                span['content'] = ''
+                span['score'] = 1.0
             span['np_img'] = span_img
 
     return spans
@@ -388,9 +484,15 @@ def fill_char_in_spans(spans, all_chars, median_span_height, return_word_box=Fal
 
     need_ocr_spans = []
     for span in spans:
+        # The table path has a separate recognizer and passes crop coordinates.
+        repair = useful_list is None and not return_word_box and any(
+            c.get("unicode_map_error") and not c["char"].isspace() for c in span["chars"]
+        )
         chars_to_content(span, return_word_box, useful_list, scale)
+        if repair and span.get("content"):
+            span["_repair_native"] = True
         # 有的span中虽然没有字但有一两个空的占位符，用宽高和content长度过滤
-        if len(span['content']) * span['height'] < span['width'] * 0.5:
+        if repair or len(span['content']) * span['height'] < span['width'] * 0.5:
             # logger.info(f"maybe empty span: {len(span['content'])}, {span['height']}, {span['width']}")
             need_ocr_spans.append(span)
         del span['height'], span['width']
@@ -477,14 +579,15 @@ def chars_to_content(span, return_word_box=False, useful_list=None, scale=None):
         char_widths = [char['bbox'][2] - char['bbox'][0] for char in span['chars']]
         # Calculate the median width
         median_width = statistics.median(char_widths)
+        has_explicit_whitespace = any(char['char'].isspace() for char in span['chars'])
 
         content = ''
         word_result = []
-        for char in span['chars']:
+        for index, char in enumerate(span['chars']):
             # 如果下一个char的x0和上一个char的x1距离超过0.25个字符宽度，则需要在中间插入一个空格
             char1 = char
-            char2 = span['chars'][span['chars'].index(char) + 1] if span['chars'].index(char) + 1 < len(span['chars']) else None
-            if not return_word_box and char2 and char2['bbox'][0] - char1['bbox'][2] > median_width * 0.25 and char['char'] != ' ' and char2['char'] != ' ':
+            char2 = span['chars'][index + 1] if index + 1 < len(span['chars']) else None
+            if not return_word_box and not has_explicit_whitespace and char2 and char2['bbox'][0] - char1['bbox'][2] > median_width * 0.25 and char['char'] != ' ' and char2['char'] != ' ':
                 new_char = f"{char['char']} "
             else:
                 new_char = char['char']
@@ -495,7 +598,21 @@ def chars_to_content(span, return_word_box=False, useful_list=None, scale=None):
         content = __replace_unicode(content)
         content = __replace_ligatures(content)
         content = __replace_ligatures(content)
-        span['content'] = content.strip()
+        if span.get("original_label") == "algorithm" and not return_word_box:
+            # PDFium may expose only the first blank of a monospace indent.
+            chars = span["chars"]
+            content = content.rstrip()
+            if content.startswith(" ") and chars[0]["char"] == " " and median_width > 0:
+                count = len(content) - len(content.lstrip(" "))
+                if count < len(chars):
+                    first, ink = chars[0]["bbox"], chars[count]["bbox"]
+                    steps = (ink[0] - first[0]) / median_width
+                    if (abs(first[1] - ink[1]) <= median_width / 2 and count < steps <= 64
+                            and abs(steps - round(steps)) <= 0.15):
+                        content = " " * (round(steps) - count) + content
+            span["content"] = content
+        else:
+            span['content'] = content.strip()
         if return_word_box:
             span['word_result'] = word_result
     del span['chars']

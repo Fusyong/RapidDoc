@@ -10,11 +10,34 @@
 
 **框架基于 [Mineru](https://github.com/opendatalab/MinerU) 二次开发，移除 VLM，专注于 Pipeline 产线下的高效文档解析，在 CPU 上也能保持不错的解析速度。**
 
-**本项目所使用的默认模型主要来源于 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) 的 [PP-StructureV3](https://www.paddleocr.ai/main/version3.x/pipeline_usage/PP-StructureV3.html) 系列（OCR、版面分析、公式识别、阅读顺序恢复，以及部分表格识别模型），并已全部转换为 ONNX 格式，支持在 CPU/GPU 上高效推理。**
+**OCR、版面和公式默认采用 PaddleOCR 系列模型，PDF 表格结构默认使用 LynxTSR。默认模型通过 ONNX Runtime 在 CPU 和 CUDA 上运行。**
 
 **同时支持自定义OCR、公式、表格模型，需实现 CustomBaseModel 的 batch_predict 方法，目前内置 [PaddleOCRVL](https://www.paddleocr.ai/main/version3.x/pipeline_usage/PaddleOCR-VL.html) 系列模型的集成。**
 
 **KittyDoc 已经成为 RapidAI 开源家族成员**
+
+## 选择解析引擎与语言 SDK
+
+RapidDoc 提供原 Python 实现和共享 Rust 引擎。原 Python 包继续使用 `rapid-doc`；新的 Python、Java、Go、Node.js 绑定调用同一套 Rust 解析核心，不需要安装原 Python 包。Rust、Java、Go 和 Node.js 应用运行时不需要 Python 环境。
+
+| 使用方式 | 包名 / 引入名 | 使用文档 |
+| --- | --- | --- |
+| 原 Python | `rapid-doc` / `rapid_doc` | [安装与使用](#安装与使用原-python-实现) |
+| Rust 引擎的 Python 绑定 | `rapid-doc-rust` / `rapid_doc_rust` | [Python SDK](bindings/python/README.md) |
+| Rust | `rapiddoc` | [Rust SDK](rust/rapiddoc/README.md) |
+| Java | `io.github.rapidai:rapid-doc` | [Java SDK](bindings/java/README.md) |
+| Go | `github.com/RapidAI/RapidDoc/bindings/go` | [Go SDK](bindings/go/README.md) |
+| Node.js / TypeScript | `rapid-doc`（npm） | [Node.js SDK](bindings/node/README.md) |
+
+**SDK `0.1.2` 发布状态（2026-12-14）：** Python 已上架 [PyPI](https://pypi.org/project/rapid-doc-rust/0.1.2/)，Java 已上架 Maven Central，Rust crates 和 Go `v0.1.2` 已发布；[六个平台的原生运行库](https://github.com/RapidAI/RapidDoc/releases/tag/sdk-v0.1.2)已公开。npm 的六个平台依赖及 `rapid-doc@0.1.2` 主包均已发布。安装方法见各 SDK 文档，变更和进度见 [CHANGELOG.md](CHANGELOG.md) 与[发布说明](docs/publishing.md)。
+
+Rust SDK 的 CPU 平台包覆盖 Windows/Linux x64 与 ARM64，以及 macOS 14+ Intel x64 / Apple Silicon ARM64。Linux x64 要求 glibc 2.35+，Linux ARM64 要求 glibc 2.38+。
+
+Rust 引擎支持 PDF、DOC、DOCX、XLS、XLSX、PPT、PPTX，Office 格式直接原生解析；PDF 模型推理使用 ONNX Runtime。PDFium、ORT、GEOS 及 CUDA 算子等运行库的提供方式随语言和平台包而异，不能只复制一个动态库部署。模型缺失时按配置自动下载，也可使用已有模型目录，详见[模型配置](docs/rust-models.md)。
+
+原 Python 与 Rust 的配置和扩展能力尚未完全一致：Rust 完整 PDF 流程支持 V2/V3/V4 版面、公式 S/M/L、LynxTSR、UNET/SLANet 和 Table Transformer；Plus-L 完整 PDF 阅读顺序、增强阅读顺序及 `use_word_box=True` 字符框拆分仍未接入。原 Python 的 Torch、其他 OCR 推理引擎及 `CustomBaseModel` 扩展不代表 Rust 绑定也支持。完整支持范围与默认值以各 SDK 文档为准。
+
+现有 [Docker / FastAPI 部署](docker/README.md)仍使用原 Python 实现，尚未切换为 Rust 镜像。两套引擎的输出、耗时和内存应在相同模型、参数及文档下比较，不保证仅更换语言即可获得固定倍数的性能提升。
 
 ---
 
@@ -25,13 +48,16 @@
 
 ## 👏 项目特点
 
+本节介绍原 Python 实现；Rust SDK 的模型和参数支持范围见上方导航。
+
 - **OCR 识别**
   - 使用 [RapidOCR](https://github.com/RapidAI/RapidOCR) 支持多种推理引擎
-  - CPU 下默认使用 OpenVINO（速度快，内存占用较高），GPU 下默认使用 torch
-  
+  - CPU/CUDA 下默认使用 ONNX Runtime：CPU 安装 `rapid-doc[cpu]`，CUDA GPU 安装 `rapid-doc[gpu]`
+
 - **版面识别**
-  - 模型使用 `PP-DocLayout` 系列 ONNX 模型（v2、plus-L、L、M、S）
-    - **PP-DocLayoutV3**：自带阅读顺序，支持异形框，默认使用
+  - 使用 `PP-DocLayout` 系列 ONNX 模型（V4、V3、V2、plus-L、L、M、S）
+    - **PP-DocLayoutV4** 默认使用，自带阅读顺序，支持异形框和页面方向校正
+    - **PP-DocLayoutV3**：自带阅读顺序，支持异形框
     - **PP-DocLayoutV2**：自带阅读顺序
     - **PP-DocLayout_plus-L**：效果好运行稳定
     - **PP-DocLayout-L**：速度快，效果也不错
@@ -39,33 +65,63 @@
 
 - **公式识别**
   - 使用 `PP-FormulaNet_plus` 系列 ONNX 模型（L、M、S）
-    - **PP-FormulaNet_plus-L**：速度慢，支持onnx  
-    - **PP-FormulaNet_plus-M**：默认使用，支持onnx和torch    
+    - **PP-FormulaNet_plus-L**：速度慢，支持onnx
+    - **PP-FormulaNet_plus-M**：默认使用，支持onnx和torch
     - **PP-FormulaNet_plus-S**：速度最快，支持onnx，复杂公式精度不够
   - 支持配置只识别行间公式
-  - cuda环境，默认使用torch推理，公式模型onnx gpu推理会报错，暂时无人解决 [PaddleOCR/issues/15125](https://github.com/PaddlePaddle/PaddleOCR/issues/15125), [PaddleX/issues/4238](https://github.com/PaddlePaddle/PaddleX/issues/4238), [Paddle2ONNX/issues/1593](https://github.com/PaddlePaddle/Paddle2ONNX/issues/1593)
+  - CPU/CUDA 下默认使用 ONNX Runtime；GPU 路径已接入内置 CUDA 算子库，详见 [算子库说明](native/onnx_ops/README.md)
+  - 显式选择 Torch 引擎时，需自行安装对应的 Torch 依赖
 
 - **表格识别**
-  - 基于 [rapid_table_self](rapid_doc/model/table/rapid_table_self) 增强，在原有基础上增强为多模型串联方案：  
-    - **表格分类**（区分有线/无线表格）
-    - **[有线表格识别UNET](https://github.com/RapidAI/TableStructureRec)** + SLANET_plus/UNITABLE（作为无线表格识别）
+  - PDF 表格结构默认使用 [LynxTSR FP32](docs/lynxtsr.md)，识别有线和无线表格的行、列及合并单元格。
+  - 默认复用 RapidDoc 的 PP-OCRv6 Small 识别单元格文字，按网格拆分有空白间隔的跨列文字，并对有字迹的空单元格补识别。
+
+### 内置的 DocVortex 原生 PDF 解析
+
+非扫描 PDF 可使用内置 DocVortex 核心的规则版面识别和原生表格结构恢复，六种 Office 格式直接原生解析，无需 LibreOffice 转换。核心采用 Python 后端，已移除 fasttext 依赖。
+
+按运行环境安装一种 Runtime：
+
+```bash
+pip install "rapid-doc[cpu]"
+# CUDA 环境选择：pip install "rapid-doc[gpu]"
+```
+
+源码来源、变更和验收记录见 [迁移记录](rapid_doc/_vendor/docvortex_core/UPSTREAM.md)。
+
+```python
+from rapid_doc import RapidDoc
+
+parser = RapidDoc(
+    layout_config={
+        "model_type": "pp_doclayoutv2",  # 扫描页和原生解析失败时的兜底模型
+        "docvortex_mode": "rule",  # 电子版快速模式
+        # "docvortex_mode": "rule_plus_s",  # PP-DocLayout-S 补公式、公式编号和印章
+    },
+    table_config={"rule_table_engine": "docvortex"},
+)
+result = parser("document.pdf")
+```
+
+`docvortex_mode` 默认为 `off`，此时直接使用 `model_type`。`rule` 优先用 DocVortex 解析电子版 PDF；`rule_plus_s` 额外用 PP-DocLayout-S 定位公式、公式编号和印章。配置 PP 版面模型作为 `model_type` 时，扫描页或 DocVortex 异常页逐页回退到该模型。只配置 `model_type="docvortex_rule"` 时保留原始 DocVortex 结果，不执行 PP 版面兜底，便于对比效果；没有原生版面结果的页面会为空。若同时设置 `docvortex_mode="rule_plus_s"`，仍会运行 PP-DocLayout-S 补充识别。表格优先使用 DocVortex 已生成的 HTML，或按表格区域恢复原生结构；未命中时使用现有表格模型。
 
 - **阅读顺序恢复**
-  - PP-DocLayoutV2和PP-DocLayoutV3使用版面模型自带的阅读顺序
+  - PP-DocLayoutV2、V3 和 V4 使用版面模型自带的阅读顺序
   - 其余版面模型，使用 PP-StructureV3 阅读顺序恢复算法，基于xycut算法和版面的结果
 
 - **推理方式**
-  - 所有模型通过 ONNXRuntime 推理，OCR可配置其他推理引擎
-  - 除了 OCR 和 PP-DocLayout-M/S 模型，OpenVINO推理会报错，暂时难以解决。[PaddleOCR/issues/16277](https://github.com/PaddlePaddle/PaddleOCR/issues/16277)
+  - 默认 Pipeline 模型（OCR、版面、公式、表格）使用 ONNX Runtime，CPU/CUDA 按安装的 Runtime 和设备配置运行
+  - OCR、公式等模块可显式配置其支持的其他引擎；原生 Office 和 DocVortex 规则解析不使用模型推理
 ---
 
 ## 基准测试结果
 
+另见 [RapidDoc 与 AnyDoc / pdf-inspector 对比](docs/benchmarks/firecrawl.md)，包含 Office 公开夹具和 OpenDataLoader Bench 200 份 PDF 的同机实测。
+
 ### 1. OmniDocBench
 
-以下是RapidDoc在 OmniDocBench v1.6 上的评估结果。
+RapidDoc 在 OmniDocBench v1.6 全量 1,651 页上使用默认模型组合，版面用 PP-DocLayoutV4，OCR 用 PP-OCRv6 Small，公式用 PP-FormulaNet_plus-M，表格用 LynxTSR。
 
-Pipeline 模型使用 PP-DocLayoutV3、PP-OCRv6-small、PP-FormulaNet_plus-M、UNET_SLANET_PLUS。
 <table style="width:100%; border-collapse: collapse;">
     <caption>Comprehensive evaluation of document parsing on OmniDocBench (v1.6_full)</caption>
     <thead>
@@ -93,7 +149,7 @@ Pipeline 模型使用 PP-DocLayoutV3、PP-OCRv6-small、PP-FormulaNet_plus-M、U
             <td><strong>95.92</strong></td>
             <td><ins>0.120<ins></td>
         </tr>
-        <tr>    
+        <tr>
             <td>GLM-OCR</td>
             <td>Specialized VLMs</td>
             <td>0.9B</td>
@@ -104,7 +160,7 @@ Pipeline 模型使用 PP-DocLayoutV3、PP-OCRv6-small、PP-FormulaNet_plus-M、U
             <td><ins>95.39<ins></td>
             <td>0.133</td>
         </tr>
-        <tr>    
+        <tr>
             <td>PaddleOCR-VL-1.5</td>
             <td>Specialized VLMs</td>
             <td>0.9B</td>
@@ -115,7 +171,7 @@ Pipeline 模型使用 PP-DocLayoutV3、PP-OCRv6-small、PP-FormulaNet_plus-M、U
             <td>94.37</td>
             <td>0.130</td>
         </tr>
-        <tr>    
+        <tr>
             <td>PaddleOCR-VL</td>
             <td>Specialized VLMs</td>
             <td>0.9B</td>
@@ -160,6 +216,17 @@ Pipeline 模型使用 PP-DocLayoutV3、PP-OCRv6-small、PP-FormulaNet_plus-M、U
             <td>0.135</td>
         </tr>
         <tr>
+            <td><strong>RapidDoc</strong></td>
+            <td>Pipeline Tools</td>
+            <td>-</td>
+            <td><strong>93.406</strong></td>
+            <td><strong>0.046</strong></td>
+            <td><strong>94.865</strong></td>
+            <td><strong>89.952</strong></td>
+            <td><strong>95.027</strong></td>
+            <td><strong>0.127</strong></td>
+        </tr>
+        <tr>
             <td>Logics-Parsing-v2</td>
             <td>Specialized VLMs</td>
             <td>4B</td>
@@ -191,6 +258,17 @@ Pipeline 模型使用 PP-DocLayoutV3、PP-OCRv6-small、PP-FormulaNet_plus-M、U
             <td>88.04</td>
             <td>91.06</td>
             <td>0.131</td>
+        </tr>
+        <tr>
+            <td><strong>RapidDoc (V3)</strong></td>
+            <td>Pipeline Tools</td>
+            <td>-</td>
+            <td><strong>93.082</strong></td>
+            <td><strong>0.046</strong></td>
+            <td><strong>94.812</strong></td>
+            <td><strong>89.034</strong></td>
+            <td><strong>94.109</strong></td>
+            <td><strong>0.134</strong></td>
         </tr>
         <tr>
             <td>MinerU-2.5</td>
@@ -257,17 +335,6 @@ Pipeline 模型使用 PP-DocLayoutV3、PP-OCRv6-small、PP-FormulaNet_plus-M、U
             <td>83.89</td>
             <td>87.75</td>
             <td>0.144</td>
-        </tr>
-        <tr>
-            <td><strong>RapidDoc</strong></td>
-            <td><strong>Pipeline Tools</strong></td>
-            <td><strong>-</strong></td>
-            <td><strong>90.157</strong></td>
-            <td><strong>0.047</strong></td>
-            <td><strong>93.777</strong></td>
-            <td><strong>81.394</strong></td>
-            <td><strong>88.402</strong></td>
-            <td><strong>0.136</strong></td>
         </tr>
         <tr>
             <td>HunyuanOCR</td>
@@ -439,12 +506,50 @@ Pipeline 模型使用 PP-DocLayoutV3、PP-OCRv6-small、PP-FormulaNet_plus-M、U
 
 ## 🛠️ 安装RapidDoc
 
+### 安装与使用原 Python 实现
+
+以下安装命令使用 `rapid-doc`，不会安装新的 Rust 引擎；Rust 引擎的 Python 绑定请参阅 [Python SDK 文档](bindings/python/README.md)。
+
 #### 使用pip安装
 ```bash
-pip install rapid-doc[cpu] -i https://mirrors.aliyun.com/pypi/simple
-或
-pip install rapid-doc[gpu] -i https://mirrors.aliyun.com/pypi/simple
+# CPU 环境
+pip install "rapid-doc[cpu]" -i https://mirrors.aliyun.com/pypi/simple
+# 或 CUDA GPU 环境
+pip install "rapid-doc[gpu]" -i https://mirrors.aliyun.com/pypi/simple
 ```
+
+设备变量优先读取 `RAPID_DOC_DEVICE_MODE`，未设置或为空时兼容读取 `MINERU_DEVICE_MODE`。
+
+CPU extra 安装 `onnxruntime`，GPU extra 安装 `onnxruntime-gpu`，用于默认模型的推理，包括 OCR 和公式模型。按运行环境选择一种；GPU extra 不会额外安装 CPU 版 Runtime，也不默认安装 Torch。两个 Runtime 发行包使用同一个 `onnxruntime` 导入名，不要同时安装。
+
+**Python 版跨平台加速（实验性）**
+
+在独立环境中安装 `pip install "rapid-doc[auto]"`，源码安装用 `pip install ".[auto]"`。设置环境变量后再创建解析器。
+
+```python
+import os
+os.environ["RAPID_DOC_DEVICE_MODE"] = "auto"
+from rapid_doc import RapidDoc
+parser = RapidDoc()
+```
+
+| 环境 | `[auto]` 安装的运行库 |
+| --- | --- |
+| Windows x64，Python 3.11+ | DirectML，含 CPU 支持 |
+| Linux x64/ARM64、Windows ARM64、macOS ARM64，Python 3.11+ | ONNX Runtime 1.32.0 和 WebGPU 插件 0.6.0 |
+| Python 3.10 或其他平台 | 标准 ONNX Runtime，依赖仍须提供对应平台的包 |
+
+安装选项决定依赖，设备变量决定运行时行为。未设置变量时保留原有默认逻辑。`auto` 依次检查 CUDA、DirectML、WebGPU 和 CPU，选择首个候选，按模型验证会话，初始化失败时记录原因并回退 CPU。已装 `[gpu]` 的用户可直接设置 `auto`，无需再装 `[auto]`。
+
+`auto` 选中 DirectML 或 WebGPU 时，用每个模型的首次实际输入与 CPU 对照。输出通过一致性检查且耗时降低超过 10% 才使用 GPU。短耗时或差距较小时会复测并取中位数。首次校准会增加时间和内存开销，选择结果缓存 30 天。设置 `RAPID_DOC_CALIBRATION=0` 可跳过校准。显式指定设备和 CUDA 不做校准。校准结束后的推理错误不会自动重试。详见[校准参数](docs/analyze_param.md)。
+
+可显式指定 `cpu`、`cuda:0`、`dml:0`、`webgpu` 或 `npu:0`。显式指定的 GPU 初始化失败会报错。需要单独选择发行包时可用 `[directml]` 或 `[webgpu]`。DirectML、CPU、CUDA 发行包共用导入名，请勿混装。WebGPU 在 Linux 需要 Vulkan 和显卡驱动，在 Windows 需满足 [D3D12 要求](https://pypi.org/project/onnxruntime-ep-webgpu/)。
+
+加速覆盖 OCR、印章、版面、公式、表格和方向分类的 ONNX 模型。部分算子仍由 CPU 执行。SLANet 默认拆分为 GPU 编码和 CPU 解码，DirectML 和 WebGPU 下的 PP-FormulaNet 也采用这一方式。自定义会话沿用调用方配置。
+
+通用 `py3-none-any` wheel 不含 CUDA 自定义算子。使用 CUDA 时默认保留标准 OCR 会话，显式要求原生算子时仍需提供对应库。该 wheel 的依赖仍需支持目标平台。
+
+在项目根目录运行 `python -m scripts.bench.ocr_ep webgpu` 可检查实际执行算子的设备、预热后的推理耗时和相对 CPU 的输出差异。可选参数为 `cpu`、`dml`、`webgpu`、`cuda`、`cuda-ops`。基准使用固定形状的模拟输入，不计入预处理、后处理和会话初始化。
 
 #### 通过源码安装
 ```bash
@@ -453,27 +558,29 @@ git clone https://github.com/RapidAI/RapidDoc.git
 cd RapidDoc
 
 # 安装依赖
-pip install -e .[cpu] -i https://mirrors.aliyun.com/pypi/simple
-或
-pip install -e .[gpu] -i https://mirrors.aliyun.com/pypi/simple
+pip install -e ".[cpu]" -i https://mirrors.aliyun.com/pypi/simple
+# 或 CUDA GPU 环境
+pip install -e ".[gpu]" -i https://mirrors.aliyun.com/pypi/simple
 ```
 #### 使用gpu推理
-```python
-# rapid-doc[gpu] 默认安装 onnxruntime-gpu 最新版
-# 需要确定onnxruntime-gpu与GPU对应，参考 https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements
 
+`rapid-doc[gpu]` 按项目依赖约束安装 `onnxruntime-gpu`（当前为 `<=1.23.0`）。CUDA/cuDNN 需满足 [CUDA Execution Provider 要求](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements)。默认 OCR 和公式模型使用 ONNX Runtime，无需切换到 Torch。
+
+OCR 默认启用 `onnx_ops`，公式 ONNX 路径也已接入内置算子库，用于 CUDA 算子支持与优化。原生库及其 CUDA/cuDNN 要求、构建方法和平台验证范围见 [算子库说明](native/onnx_ops/README.md)。这些原生库与 `onnxruntime-gpu` 是不同组件，安装 Runtime 不代表原生库及其系统依赖都已就绪。
+
+```python
 # 在 Python 中指定 GPU（必须在导入 rapid_doc 之前设置）
 import os
 # 使用默认 GPU（cuda:0）
-os.environ['MINERU_DEVICE_MODE'] = "cuda"
+os.environ['RAPID_DOC_DEVICE_MODE'] = "cuda"
 # 或指定 GPU 编号，例如使用第二块 GPU（cuda:1）
-os.environ['MINERU_DEVICE_MODE'] = "cuda:1"
+os.environ['RAPID_DOC_DEVICE_MODE'] = "cuda:1"
 ```
 #### 使用PaddleOCRVL系列推理
-vl模型的部署，参考[官方文档](https://www.paddleocr.ai/main/version3.x/pipeline_usage/PaddleOCR-VL.html#31-vlm) 
+vl模型的部署，参考[官方文档](https://www.paddleocr.ai/main/version3.x/pipeline_usage/PaddleOCR-VL.html#31-vlm)
 ```python
 import os
-os.environ['PADDLEOCRVL_VERSION'] = "v1.6"
+os.environ['PADDLEOCRVL_VERSION'] = "v1.8"  # 支持 v1、v1.5、v1.6、v1.8，须与服务版本一致
 os.environ['PADDLEOCRVL_VL_REC_BACKEND'] = "vllm-server"
 os.environ['PADDLEOCRVL_VL_VL_REC_SERVER_URL'] = "http://localhost:8118/v1"
 
@@ -539,38 +646,18 @@ for output in outputs:
 
 ## 模型下载
 不指定模型路径，初次运行时，会自动下载
-- [RapidDoc 模型集（版面/公式/表格）](https://www.modelscope.cn/models/RapidAI/RapidDoc)  
-- [RapidOCR 模型](https://www.modelscope.cn/models/RapidAI/RapidOCR)  
-- [部分表格模型RapidTable](https://www.modelscope.cn/models/RapidAI/RapidTable) 
+- [RapidDoc 模型集（版面/公式/表格）](https://www.modelscope.cn/models/RapidAI/RapidDoc)
+- [RapidOCR 模型](https://www.modelscope.cn/models/RapidAI/RapidOCR)
+- [部分表格模型RapidTable](https://www.modelscope.cn/models/RapidAI/RapidTable)
 
 ---
-
-## 📌 TODO
-
-- [x] 跨页表格合并
-- [x] 复选框识别，使用opencv（默认关闭、opencv识别存在误检）
-- [x] 提供 fastapi，支持cpu和gpu版本的docker镜像构建
-- [x] 文本型pdf，表格非OCR文本提取
-- [x] 文本型pdf，使用pypdfium2提取文本框bbox
-- [x] 文本型pdf，支持0/90/270度三个方向的表格解析
-- [x] 文本型pdf，使用pypdfium2提取原始图片（默认截图会导致清晰度降低和图片边界可能丢失部分）
-- [x] 表格内公式提取，表格内图片提取
-- [x] 优化阅读顺序，支持多栏、竖排等复杂版面恢复
-- [x] 公式支持torch推理，可用GPU加速
-- [x] 版面、表格模型支持openvino
-- [x] markdown转docx、html
-- [x] 支持 PP-DocLayoutV2 版面识别+阅读顺序
-- [x] OmniDocBench评测
-- [x] 支持自定义的ocr、table、公式。支持PaddleOCR-VL系列
-- [x] 支持docx/doc、pptx/ppt、xlsx/xls的原生解析（不使用模型）
-- [x] 支持印章文本检测
-- [x] 文档方向90°、270°矫正（默认关闭），表格方向90°、270°矫正（默认开启）
 
 ## 🙏 致谢
 
 - [MinerU](https://github.com/opendatalab/MinerU)
 - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)
 - [RapidOCR](https://github.com/RapidAI/RapidOCR)
+- [LynxTSR](https://github.com/torvexlabs/lynxtsr)
 
 ## Star History
 

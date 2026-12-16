@@ -9,6 +9,8 @@ from ...model.formula.rapid_formula_model import RapidFormulaModel
 from ...model.ocr.rapid_ocr import RapidOcrModel
 from ...model.orientation.rapid_orientation_model import RapidOrientationModel
 from ...model.table.rapid_table import RapidTableModel
+from ...model.docvortex_adapter import use_docvortex_table_rules, use_docvortex_ocr_table_rules
+from ...utils.device_env import device_from_env
 from ...utils.hash_utils import make_hashable
 
 def table_model_init(lang=None, ocr_config=None, table_config=None):
@@ -47,7 +49,7 @@ def ocr_model_init(det_db_box_thresh=0.5, lang=None, ocr_config=None, det_db_unc
             det_db_box_thresh=det_db_box_thresh,
             lang=lang,
             ocr_config=ocr_config,
-            use_dilation=True,
+            use_dilation=False,
             det_db_unclip_ratio=det_db_unclip_ratio,
             enable_merge_det_boxes=enable_merge_det_boxes,
             is_seal=is_seal)
@@ -83,6 +85,7 @@ class AtomModelSingleton:
         else:
             key = atom_model_name
 
+        key = (device_from_env(), key)
         if key not in self._models:
             self._models[key] = atom_model_init(model_name=atom_model_name, **kwargs)
         return self._models[key]
@@ -169,11 +172,13 @@ class MineruPipelineModel:
         )
         # init table model
         if self.apply_table:
-            self.table_model = atom_model_manager.get_atom_model(
-                atom_model_name=AtomicModel.Table,
-                lang=self.lang,
-                ocr_config=self.ocr_config,
-                table_config=self.table_config,
-            )
+            self.table_model = None
+            if not (use_docvortex_table_rules(self.table_config) or use_docvortex_ocr_table_rules(self.table_config)) or self.table_config.get('custom_model') is not None:
+                self.table_model = atom_model_manager.get_atom_model(
+                    atom_model_name=AtomicModel.Table,
+                    lang=self.lang,
+                    ocr_config=self.ocr_config,
+                    table_config=self.table_config,
+                )
 
         logger.info('DocAnalysis init done!')

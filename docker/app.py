@@ -13,16 +13,15 @@ from typing import Optional, List
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, UploadFile, File, Form
+from fastapi import FastAPI, UploadFile, File, Form, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from starlette.background import BackgroundTask
 from loguru import logger
 
 from file_converter import ensure_pdf, OFFICE_EXTENSIONS
-from rapid_doc.cli.common import aio_do_parse, old_office_suffixes, pdf_suffixes, image_suffixes, office_suffixes
+from rapid_doc.cli.common import aio_do_parse, pdf_suffixes, image_suffixes, office_suffixes
 from rapid_doc.utils.empty_office import normalize_empty_office_bytes
-from rapid_doc.utils.office_converter import convert_legacy_office_to_modern
 from rapid_doc.utils.pdf_image_tools import images_bytes_to_pdf_bytes
 from rapid_doc.model.custom.paddleocr_vl.paddleocr_vl import PaddleOCRVLTableModel, PaddleOCRVLOCRModel, PaddleOCRVLFormulaModel
 from rapid_doc.version import __version__
@@ -147,6 +146,7 @@ def has_vl_env():
     summary="Parse files using RapidDoc - Compatible with official API",
 )
 async def file_parse(
+    request: Request,
     files: List[UploadFile] = File(...),
     output_dir: str = Form("./output"),
     clear_output_file: bool = Form(True),
@@ -190,6 +190,16 @@ async def file_parse(
         end_page_id: End page ID for parsing
     """
     try:
+        # Newer FastAPI treats omitted bool Form fields as unchecked checkboxes
+        # (False), including fields declared with Form(True). This API uses
+        # omission to mean the documented default; explicit false still wins.
+        form_data = await request.form()
+        clear_output_file = clear_output_file if 'clear_output_file' in form_data else True
+        formula_enable = formula_enable if 'formula_enable' in form_data else True
+        table_enable = table_enable if 'table_enable' in form_data else True
+        return_md = return_md if 'return_md' in form_data else True
+        return_images = return_images if 'return_images' in form_data else True
+
         # 创建唯一的输出目录
         unique_dir = os.path.join(output_dir, str(uuid.uuid4()))
         os.makedirs(unique_dir, exist_ok=True)
@@ -232,11 +242,8 @@ async def file_parse(
                 with open(temp_file_path, "wb") as tmp_f:
                     tmp_f.write(await file.read())
 
-                if file_suffix in old_office_suffixes:
-                    convert_file_path = convert_legacy_office_to_modern(temp_file_path)
-                else:
-                    # 转为 pdf
-                    convert_file_path, temp_pdf_to_delete = ensure_pdf(temp_file_path, temp_dir)
+                # 其他文档格式仍使用独立的转 PDF 工具。
+                convert_file_path, temp_pdf_to_delete = ensure_pdf(temp_file_path, temp_dir)
                 if not convert_file_path:
                     return JSONResponse(
                         content={"error": f"Failed to convert Office/document: {file.filename}"},

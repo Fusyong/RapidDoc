@@ -3,6 +3,9 @@ from typing import List, Dict, Any
 
 from rapid_doc.model.ocr.ocr_patch import apply_ocr_patch
 from rapid_doc.model.ocr.seal_crop import SortPolyBoxes, CropByPolys
+from rapid_doc.model.ocr.onnx_ops_session import (
+    ops_settings, install_onnx_ops, configure_cuda_onnx,
+)
 
 # 应用所有 OCR 相关补丁
 apply_ocr_patch()
@@ -20,11 +23,11 @@ from rapidocr.ch_ppocr_rec import TextRecInput, TextRecOutput
 from tqdm import tqdm
 
 from rapid_doc.utils.config_reader import get_device
-from rapid_doc.utils.model_utils import check_openvino
 from rapid_doc.utils.ocr_utils import check_img, preprocess_image, sorted_boxes, merge_det_boxes, update_det_boxes, get_rotate_crop_image
 from rapidocr.inference_engine.base import InferSession
 from importlib.metadata import version
-rapidocr_version = version("rapidocr")
+from packaging.version import Version
+rapidocr_version = Version(version("rapidocr"))
 models_dir = os.getenv('RAPID_MODELS_DIR', None)
 models_root_path = Path(models_dir) if models_dir else None
 if models_dir:
@@ -41,7 +44,10 @@ DEFAULT_SEAL_DEBUG_DIR = os.path.join(
 )
 
 class RapidOcrModel(object):
-    def __init__(self, det_db_box_thresh=0.5, lang=None, ocr_config=None, use_dilation=True, det_db_unclip_ratio=1.8, enable_merge_det_boxes=True, is_seal=False):
+    def __init__(self, det_db_box_thresh=0.5, lang=None, ocr_config=None, use_dilation=False, det_db_unclip_ratio=1.8, enable_merge_det_boxes=True, is_seal=False):
+        ocr_config = dict(ocr_config or {})
+        implicit_ops = "onnx_ops" not in ocr_config
+        onnx_ops_settings = ops_settings(ocr_config.pop("onnx_ops", True))
         self.drop_score = 0.5
         self.enable_merge_det_boxes = enable_merge_det_boxes
         self.is_seal = is_seal
@@ -64,16 +70,15 @@ class RapidOcrModel(object):
             "Det.use_dilation": use_dilation,
             "Det.unclip_ratio": det_db_unclip_ratio,
         }
-        if models_root_path and rapidocr_version >= "3.8.0":
+        if models_root_path and rapidocr_version >= Version("3.8.0"):
             default_params["Global.model_root_dir"] = models_root_path
 
         # 获取用户传入的 engine_type
         engine_type = ocr_config.get('engine_type') if ocr_config else None
         rapid_doc_dir = Path(os.path.abspath(__file__)).parent.parent.parent
-        # CPU 上优先使用 OpenVINO（如果可用且用户未指定 engine_type）
-        if device.startswith('cpu') and check_openvino() and not engine_type:
-            default_params["Det.engine_type"] = EngineType.OPENVINO
-            default_params["Rec.engine_type"] = EngineType.OPENVINO
+        if device.startswith('cpu') and not engine_type:
+            default_params["Det.engine_type"] = EngineType.ONNXRUNTIME
+            default_params["Rec.engine_type"] = EngineType.ONNXRUNTIME
         if engine_type == EngineType.TORCH:
             default_params["Det.engine_type"] = EngineType.TORCH
             default_params["Rec.engine_type"] = EngineType.TORCH
@@ -85,13 +90,15 @@ class RapidOcrModel(object):
 
         if device.startswith('cuda'):
             if not engine_type:
-                # cuda 环境默认使用 torch
-                default_params["Det.engine_type"] = EngineType.TORCH
-                default_params["Rec.engine_type"] = EngineType.TORCH
+                # The plugin opt-in selects ONNX; otherwise keep the Torch default.
+                cuda_engine = EngineType.ONNXRUNTIME if onnx_ops_settings else EngineType.TORCH
+                for task in ("Det", "Rec"):
+                    if not onnx_ops_settings or f"{task}.engine_type" not in ocr_config:
+                        default_params[f"{task}.engine_type"] = cuda_engine
             gpu_id = int(device.split(':')[1]) if ':' in device else 0 # GPU 编号
             if default_params.get('Det.engine_type') == EngineType.TORCH:
                 default_params['EngineConfig.torch.use_cuda'] = True
-                if rapidocr_version <= "3.4.2":
+                if rapidocr_version <= Version("3.4.2"):
                     default_params['EngineConfig.torch.gpu_id'] = gpu_id
                 else:
                     default_params['EngineConfig.torch.cuda_ep_cfg.device_id'] = gpu_id
@@ -103,7 +110,7 @@ class RapidOcrModel(object):
             npu_id = int(device.split(':')[1]) if ':' in device else 0  # npu 编号
             if default_params.get('Det.engine_type') == EngineType.TORCH:
                 default_params['EngineConfig.torch.use_npu'] = True
-                if rapidocr_version <= "3.4.2":
+                if rapidocr_version <= Version("3.4.2"):
                     default_params['EngineConfig.torch.npu_id'] = npu_id
                 else:
                     default_params['EngineConfig.torch.npu_ep_cfg.device_id'] = npu_id
@@ -111,6 +118,8 @@ class RapidOcrModel(object):
         default_params.pop('use_det_mode', None)
         default_params.pop('custom_model', None)
         default_params.pop('seal_enable', None)
+
+        configure_cuda_onnx(default_params, device, rapidocr_version)
 
         if default_params["Det.engine_type"] in [EngineType.ONNXRUNTIME, EngineType.OPENVINO]:
             if not default_params.get("Det.model_path"):
@@ -124,15 +133,15 @@ class RapidOcrModel(object):
             if not default_params.get("Rec.rec_keys_path"):
                 v6_dict_path = os.path.join(rapid_doc_dir, 'resources', 'ppocrv6_dict.txt')
                 default_params["Rec.rec_keys_path"] = v6_dict_path
-        # elif default_params["Det.engine_type"] in [EngineType.TORCH]:
-        #     if not default_params.get("Det.model_path"):
-        #         v6_det_small_path = os.path.join(rapid_doc_dir, 'resources', 'PP-OCRv6_det_small.safetensors')
-        #         default_params["Det.model_path"] = v6_det_small_path
-        #     if not default_params.get("Rec.model_path"):
-        #         v6_rec_small_path = os.path.join(rapid_doc_dir, 'resources', 'PP-OCRv6_rec_small.safetensors')
-        #         default_params["Rec.model_path"] = v6_rec_small_path
-        #         v6_dict_path = os.path.join(rapid_doc_dir, 'resources', 'ppocrv6_dict.txt')
-        #         default_params["Rec.rec_keys_path"] = v6_dict_path
+        elif default_params["Det.engine_type"] in [EngineType.TORCH]:
+            if not default_params.get("Det.model_path"):
+                v6_det_small_path = os.path.join(rapid_doc_dir, 'resources', 'PP-OCRv6_det_small.safetensors')
+                default_params["Det.model_path"] = v6_det_small_path
+            if not default_params.get("Rec.model_path"):
+                v6_rec_small_path = os.path.join(rapid_doc_dir, 'resources', 'PP-OCRv6_rec_small.safetensors')
+                default_params["Rec.model_path"] = v6_rec_small_path
+                v6_dict_path = os.path.join(rapid_doc_dir, 'resources', 'ppocrv6_dict.txt')
+                default_params["Rec.rec_keys_path"] = v6_dict_path
 
         if self.is_seal:
             # 印章识别参数
@@ -146,12 +155,8 @@ class RapidOcrModel(object):
             default_params['Det.use_dilation'] = False
             default_params['Det.ocr_version'] = OCRVersion.PPOCRV4
             # default_params['Rec.ocr_version'] = OCRVersion.PPOCRV4 #印章使用v4的rec模型效果更好
-            if device.startswith('cpu') and check_openvino() and not engine_type:
-                default_params["Det.engine_type"] = EngineType.OPENVINO
-                default_params["Rec.engine_type"] = EngineType.OPENVINO
-            else:
-                default_params["Det.engine_type"] = EngineType.ONNXRUNTIME
-                default_params["Rec.engine_type"] = EngineType.ONNXRUNTIME
+            default_params["Det.engine_type"] = EngineType.ONNXRUNTIME
+            default_params["Rec.engine_type"] = EngineType.ONNXRUNTIME
 
             seal_det_model_path = os.path.join(rapid_doc_dir, 'resources', 'pp-ocrv4_mobile_seal_det.onnx')
             default_params['Det.model_path'] = seal_det_model_path
@@ -170,6 +175,30 @@ class RapidOcrModel(object):
             self.enable_merge_det_boxes = False
 
         self.ocr_engine = RapidOCR(params=default_params)
+        # RapidOCR 3.10+ loads adapters lazily. This wrapper calls Det/Rec
+        # directly, so load both before replacing sessions or reading metadata.
+        for task in ("det", "rec"):
+            load_model = getattr(self.ocr_engine, f"_load_{task}_model", None)
+            if callable(load_model) and getattr(self.ocr_engine, f"text_{task}", None) is None:
+                load_model()
+        if device.split(":")[0] in ("auto", "cuda", "dml", "directml", "webgpu"):
+            from rapid_doc.model.ocr.gpu_session import install_gpu_sessions
+
+            install_gpu_sessions(self.ocr_engine, device)
+        if (device.startswith("cuda") or device == "auto") and implicit_ops and not os.getenv("ONNXRUNTIME_OPS_LIBRARY"):
+            # A portable wheel has no bundled plugin. Keep RapidOCR's CUDA sessions.
+            from rapid_doc.backend.onnx_ops.native import library_path
+
+            try:
+                library_path()
+            except FileNotFoundError:
+                onnx_ops_settings = None
+        if device == "auto" and implicit_ops and onnx_ops_settings:
+            onnx_ops_settings["fallback"] = True
+        self.onnx_ops_reports = install_onnx_ops(self.ocr_engine, onnx_ops_settings)
+        if self.onnx_ops_reports:
+            for task, report in self.onnx_ops_reports.items():
+                logger.info("OCR {} ONNX ops: {}", task, report)
         self.text_detector = self.ocr_engine.text_det
         self.text_recognizer = self.ocr_engine.text_rec
         self.rec_batch_num = self.text_recognizer.rec_batch_num
@@ -403,7 +432,7 @@ class RapidOcrModel(object):
                 img_crop = get_rotate_crop_image(ori_im, tmp_box)
                 img_crop_list.append(img_crop)
 
-        rec_result = self.text_recognizer(TextRecInput(img_crop_list))
+        rec_result = self.text_recognizer_call(TextRecInput(img_crop_list))
         rec_res = list(zip(rec_result.txts, rec_result.scores))
         elapse = rec_result.elapse
         # logger.debug("rec_res num  : {}, elapsed : {}".format(len(rec_res), elapse))
@@ -437,10 +466,10 @@ class RapidOcrModel(object):
 
         batch_num = self.text_recognizer.rec_batch_num
         with tqdm(total=img_num, desc=tqdm_desc, disable=not tqdm_enable) as pbar:
-            index = 0
             elapse = 0
-            for beg_img_no in range(0, img_num, batch_num):
-                end_img_no = min(img_num, beg_img_no + batch_num)
+            from .recognition_batch import batch_ranges
+            _, rec_height, rec_width = self.text_recognizer.rec_image_shape[:3]
+            for beg_img_no, end_img_no in batch_ranges(width_list, indices, batch_num, rec_height, rec_width):
 
                 # Parameter Alignment for PaddleOCR
                 imgC, imgH, imgW = self.text_recognizer.rec_image_shape[:3]
@@ -476,8 +505,7 @@ class RapidOcrModel(object):
                 elapse += time.perf_counter() - start_time
 
                 # 更新进度条，每次增加batch_size，但要注意最后一个batch可能不足batch_size
-                current_batch_size = min(batch_num, img_num - index * batch_num)
-                index += 1
+                current_batch_size = end_img_no - beg_img_no
                 pbar.update(current_batch_size)
 
             all_line_results, all_word_results = list(zip(*rec_res))
@@ -560,12 +588,20 @@ class RapidOcrModel(object):
 
 
 if __name__ == '__main__':
-    rapid_ocr = RapidOcrModel()
-    img = cv2.imread("C:\\ocr\\img\\aaa.png")
+    from rapidocr import EngineType as OCREngineType, OCRVersion, ModelType as OCRModelType
+    ocr_config = {
+        # 新增的自定义参数
+        "engine_type": OCREngineType.ONNXRUNTIME, # 统一设置推理引擎 总运行时间: 5.039876222610474秒
+        # "engine_type": OCREngineType.OPENVINO,  # 统一设置推理引擎 总运行时间: 4.724567413330078秒
+        # "engine_type": OCREngineType.TORCH,  # 统一设置推理引擎 总运行时间: 4.724567413330078秒
+    }
+    rapid_ocr = RapidOcrModel(ocr_config=ocr_config)
+    # rapid_ocr = RapidOcrModel()
+    img = cv2.imread("reader_order_01.png")
     start_time1 = time.time()
-    for i in range(10):
+    for i in range(1):
         start_time = time.time()
-        ocr_res = rapid_ocr.ocr(img=img, det=True, rec=False)
+        ocr_res = rapid_ocr.ocr(img=img, det=True, rec=True)
         print(f"运行时间: {time.time() - start_time}秒")
     print(f"总运行时间: {time.time() - start_time1}秒")
 

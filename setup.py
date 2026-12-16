@@ -1,62 +1,39 @@
+"""Tag wheels with native ops and exclude binaries for other platforms."""
+import os
+import sys
+import platform
 from pathlib import Path
-from setuptools import setup, find_packages
-from rapid_doc.version import __version__
+from setuptools import Distribution, setup
+from setuptools.command.build_py import build_py
+from wheel.bdist_wheel import bdist_wheel
+
+ROOT = Path(__file__).parent
+LIB = ROOT / "rapid_doc/backend/onnx_ops/lib"
+SUFFIX = ".dll" if sys.platform == "win32" else ".so" if sys.platform == "linux" else None
+if os.environ.get("RAPIDDOC_PURE_WHEEL") == "1" or platform.machine().lower() not in ("amd64", "x86_64"):
+    SUFFIX = None  # Bundled native artifacts currently target x86_64 only.
 
 
-def parse_requirements(filename):
-    with open(filename) as f:
-        lines = f.read().splitlines()
-
-    requires = []
-
-    for line in lines:
-        if "http" in line:
-            pkg_name_without_url = line.split('@')[0].strip()
-            requires.append(pkg_name_without_url)
-        else:
-            requires.append(line)
-
-    return requires
+class NativeDistribution(Distribution):
+    def has_ext_modules(self):
+        return bool(SUFFIX and list(LIB.glob("*" + SUFFIX)))
 
 
-if __name__ == '__main__':
-    with Path(Path(__file__).parent,
-              'README.md').open(encoding='utf-8') as file:
-        long_description = file.read()
-    setup(
-        name="rapid_doc",  # 项目名
-        version=__version__,  # 自动从tag中获取版本号
-        license="Apache 2.0",
-        author='',  # 作者名
-        author_email='',  # 作者邮箱
-        packages=find_packages() + ["rapid_doc.resources"],  # 包含所有的包
-        package_data={
-            "rapid_doc.resources": ["**"],  # 包含 rapid_doc/resources 目录下的所有文件
-            "": ["*.yaml"],  # 包含所有包里的 .yaml 文件
-        },
-        install_requires=parse_requirements('requirements.txt'),  # 项目依赖的第三方库
-        # extras_require={
-        # },
-        description="A practical tool for converting PDF to Markdown",  # 简短描述
-        long_description=long_description,  # 详细描述
-        long_description_content_type="text/markdown",  # 如果README是Markdown格式
-        project_urls={
-            "Home": "https://github.com/RapidAI",
-            "Repository": "https://github.com/RapidAI/RapidOCR",
-        },
-        keywords=["rapid-doc, rapid_doc, onnx, convert, pdf, markdown"],
-        classifiers=[
-            "Programming Language :: Python :: 3.10",
-            "Programming Language :: Python :: 3.11",
-            "Programming Language :: Python :: 3.12",
-            "Programming Language :: Python :: 3.13",
-        ],
-        python_requires=">=3.10,<3.14",  # 项目依赖的 Python 版本
-        entry_points={
-            "console_scripts": [
+class PlatformBuild(build_py):
+    def find_data_files(self, package, src_dir):
+        files = super().find_data_files(package, src_dir)
+        return [p for p in files if Path(p).suffix not in (".so", ".dll")
+                or Path(p).suffix == SUFFIX]
 
-            ],
-        },  # 项目提供的可执行命令
-        include_package_data=True,  # 是否包含非代码文件，如数据文件、配置文件等
-        zip_safe=False,  # 是否使用 zip 文件格式打包，一般设为 False
-    )
+
+class PlatformWheel(bdist_wheel):
+    def get_tag(self):
+        python, abi, plat = super().get_tag()
+        if self.distribution.has_ext_modules():
+            # The native library uses the ONNX Runtime C API, not the CPython ABI.
+            return "py3", "none", plat
+        return python, abi, plat
+
+
+setup(distclass=NativeDistribution,
+      cmdclass={"build_py": PlatformBuild, "bdist_wheel": PlatformWheel})

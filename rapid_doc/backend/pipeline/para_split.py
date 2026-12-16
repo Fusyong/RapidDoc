@@ -1,9 +1,12 @@
 import copy
+import re
+from statistics import median
 from rapid_doc.utils.enum_class import ContentType, BlockType, SplitFlag
-from rapid_doc.utils.language import detect_lang
+from rapid_doc.utils.text_boundary import uses_unspaced_script
 
 
-LINE_STOP_FLAG = ('.', '!', '?', '。', '！', '？', ')', '）', '"', '”', ':', '：', ';', '；')
+SENTENCE_END_FLAGS = ('.', '!', '?', '。', '！', '？')
+LINE_STOP_FLAG = (*SENTENCE_END_FLAGS, ')', '）', '"', '”', ':', '：', ';', '；')
 LIST_END_FLAG = ('.', '。', ';', '；')
 
 
@@ -45,6 +48,13 @@ def __process_blocks(blocks):
                     max(line["bbox"][2] for line in current_block["lines"]),
                     max(line["bbox"][3] for line in current_block["lines"]),
                 ]
+            if current_group:
+                previous = current_group[-1]
+                left, _, right, _ = current_block["bbox_fs"]
+                prev_left, _, prev_right, _ = previous["bbox_fs"]
+                if (current_block.get("page_num") == previous.get("page_num")
+                        and min(right, prev_right) <= max(left, prev_left)):
+                    flush_current_group()
             # 累积到当前 text group
             current_group.append(current_block)
 
@@ -71,6 +81,41 @@ def __process_blocks(blocks):
 
 
 def __is_list_or_index_block(block):
+    kind = __classify_list_or_index_block(block)
+    if kind != BlockType.TEXT:
+        return kind
+    lines = block['lines']
+    if len(lines) >= 5:
+        first, second = lines[:2]
+        spans = first['spans']
+        left, top, right, bottom = first['bbox']
+        block_left, _, block_right, block_bottom = block['bbox_fs']
+        width = block_right - block_left
+        next_left, next_top, next_right, next_bottom = second['bbox']
+        if (len(spans) == 1 and spans[0]['type'] == ContentType.TEXT
+                and 1 <= len(number := spans[0]['content'].strip()) <= 4 and number.isdigit()
+                and right - left <= .2 * width
+                and abs((left + right) - (block_left + block_right)) <= .2 * width
+                and next_right - next_left >= .5 * width
+                and next_top + next_bottom - top - bottom >= 1.5 * (bottom - top)):
+            body = lines[1:]
+            formula_rows = sum(
+                any(span['type'] == ContentType.INLINE_EQUATION for span in line['spans'])
+                for line in body
+            )
+            if formula_rows >= 3 and 2 * formula_rows >= len(body):
+                # A centered numeric annotation can precede a series of
+                # formula rows. Keep it in the output, but classify the body
+                # using the rows that carry the actual derivation.
+                frame = [block_left, min(line['bbox'][1] for line in body), block_right, block_bottom]
+                kind = __classify_list_or_index_block({**block, 'lines': body, 'bbox_fs': frame})
+                if kind != BlockType.TEXT:
+                    body[0][ListLineTag.IS_LIST_START_LINE] = True
+                    return kind
+    return BlockType.TEXT
+
+
+def __classify_list_or_index_block(block):
     # 一个block如果是list block 应该同时满足以下特征
     # 1.block内有多个line 2.block 内有多个line左侧顶格写 3.block内有多个line 右侧不顶格（狗牙状）
     # 1.block内有多个line 2.block 内有多个line左侧顶格写 3.多个line以endflag结尾
@@ -123,8 +168,16 @@ def __is_list_or_index_block(block):
             lines_text_list.append(line_text)
             block_text = ''.join(lines_text_list)
 
-        block_lang = detect_lang(block_text)
-        # logger.info(f"block_lang: {block_lang}")
+        # A numbered clause can start on the next physical line of a paragraph.
+        first_text = lines_text_list[0]
+        if (
+            not _LIST_START.match(first_text)
+            and _LIST_START.match(lines_text_list[1])
+            and any(_LIST_START.match(part.lstrip()) for part in re.split(r'[:：;；]', first_text)[1:])
+        ):
+            return BlockType.TEXT
+
+        unspaced_script = uses_unspaced_script(block_text)
 
         for line in block['lines']:
             line_mid_x = (line['bbox'][0] + line['bbox'][2]) / 2
@@ -148,7 +201,7 @@ def __is_list_or_index_block(block):
                 right_close_num += 1
             else:
                 # 类中文没有超长单词的情况，可以用统一的阈值
-                if block_lang in ['zh', 'ja', 'ko']:
+                if unspaced_script:
                     closed_area = 0.26 * block_weight
                 else:
                     # 右侧不顶格情况下是否有一段距离，拍脑袋用0.3block宽度做阈值
@@ -270,7 +323,58 @@ def __is_list_or_index_block(block):
         return BlockType.TEXT
 
 
-def __merge_2_text_blocks(block1, block2):
+# DocVortex 0.6.12 policy adapted to RapidDoc lines/spans; freeze before reverse merging.
+_LIST_START = re.compile(r"^(?:[-*+•●○▪▫◦‣⁃–—](?:\s|$)|[（(]?(?:\d+|[A-Za-z]|[IVXLCDMivxlcdm]+)[.．、)）]|[\[［]\d+[\]］]|[一二三四五六七八九十百]+[、.．)）]|[①-⑳])")
+
+def _body_lines(block):
+    return [line['bbox'] for line in block.get('lines', [])]
+
+def _body_content(block):
+    return ''.join(str(span.get('content', '')) for line in block.get('lines', []) for span in line.get('spans', [])).strip()
+
+def _vertical_lines(lines):
+    return bool(lines) and sum((b[3]-b[1]) / max(b[2]-b[0], 1e-12) > 2 for b in lines) / len(lines) > .8
+
+def _indented_body(block):
+    lines = _body_lines(block)
+    text = _body_content(block)
+    if block.get('type') != 'text' or block.get('_reference_start') is not None or not text or _LIST_START.match(text) or len(lines) < 2 or _vertical_lines(lines):
+        return False
+    first = lines[0]
+    height = first[3]-first[1]
+    left = min(b[0] for b in lines[1:])
+    return height > 0 and max(b[2] for b in lines)-first[2] < height and first[0]-left >= height/2 and all(abs(b[0]-left) < (b[3]-b[1])/2 for b in lines[1:])
+
+def _uppercase_continuations(blocks):
+    evidence = {block['page_num'] for block in blocks if _indented_body(block)}
+    allowed = set()
+    for index, current in enumerate(blocks):
+        if not index or current['page_num'] not in evidence:
+            continue
+        previous = blocks[index-1]
+        if any(b.get('type') != 'text' or b.get('_reference_start') is not None or _LIST_START.match(_body_content(b)) for b in (current,previous)):
+            continue
+        lines, prior = _body_lines(current), _body_lines(previous)
+        if not lines or not prior or _vertical_lines(lines) or _vertical_lines(prior):
+            continue
+        if current['page_num'] == previous['page_num'] and not (min(b[0] for b in lines) >= max(b[2] for b in prior) and lines[0][3] < prior[-1][1]):
+            continue
+        if len(lines) == 1:
+            following=[]
+            for block in blocks[index+1:]:
+                if block['page_num'] != current['page_num'] or block.get('type') != 'text' or _vertical_lines(_body_lines(block)):
+                    break
+                following.extend(_body_lines(block))
+                if len(following) >= 5:
+                    break
+            h=lines[0][3]-lines[0][1]
+            aligned=[b for b in following[:5] if min(h,b[3]-b[1]) > 0 and max(h,b[3]-b[1])/min(h,b[3]-b[1]) <= 1.5 and abs(b[0]-lines[0][0]) <= max(h,b[3]-b[1])]
+            if len(aligned) < 3 or abs(lines[0][0]-median(b[0] for b in aligned)) >= h/2:
+                continue
+        allowed.add(id(current))
+    return allowed
+
+def __merge_2_text_blocks(block1, block2, *, allow_uppercase_start=False):
     if len(block1['lines']) > 0 and len(block2['lines']) > 0:
         first_line = block1['lines'][0]
         line_height = first_line['bbox'][3] - first_line['bbox'][1]
@@ -291,13 +395,16 @@ def __merge_2_text_blocks(block1, block2):
                             # 上一个block的最后一个line的右边界和block的右边界差距不超过line_height
                             abs(block2['bbox_fs'][2] - last_line['bbox'][2]) < line_height
                             # 上一个block的最后一个span不是以特定符号结尾
-                            and not last_span['content'].endswith(LINE_STOP_FLAG)
+                            and (
+                                not last_span['content'].endswith(LINE_STOP_FLAG)
+                                or (allow_uppercase_start and last_span['content'].endswith(SENTENCE_END_FLAGS))
+                            )
                             # 两个block宽度差距超过2倍也不合并
                             and abs(block1_weight - block2_weight) < min_block_weight
                             # 下一个block的第一个字符是数字
                             and not span_start_with_num
                             # 下一个block的第一个字符是大写字母
-                            and not span_start_with_big_char
+                            and (not span_start_with_big_char or allow_uppercase_start)
                             # 下一个块的y0要比上一个块的y1小
                             and block1['bbox'][1] < block2['bbox'][3]
                             # 两个块任意一个块需要大于1行
@@ -335,6 +442,7 @@ def __is_list_group(text_blocks_group):
     return True
 
 def __para_merge_page(blocks):
+    uppercase_continuations = _uppercase_continuations(blocks)
     page_text_blocks_groups = __process_blocks(blocks)
 
     for group in page_text_blocks_groups:
@@ -362,7 +470,7 @@ def __para_merge_page(blocks):
                         and prev_block["type"] == "text"
                         and not is_list_group
                     ):
-                        __merge_2_text_blocks(current_block, prev_block)
+                        __merge_2_text_blocks(current_block, prev_block, allow_uppercase_start=id(current_block) in uppercase_continuations)
 
                     elif (
                         (current_block["type"] == BlockType.LIST and prev_block["type"] == BlockType.LIST)

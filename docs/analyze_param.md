@@ -19,10 +19,101 @@ def doc_analyze(
 ```
 在mineru参数基础上新增了layout_config、ocr_config、formula_config、table_config、checkbox_config参数
 
+### 小页面 PDF 放大
+
+RapidDoc 的 Python 和 Rust 默认保持原渲染比例。设置环境变量 `RAPIDDOC_PDF_AUTO_UPSCALE=1` 开启，设为 `0` 关闭。MinerU 4.4.4 的共享 PDF 渲染入口默认继承 DocVortex 设置，两者未配置时开启。RapidDoc 保留原默认值以便对照评测，不读取 MinerU 的环境变量。
+
+开启后，小页面按长短边等比放大至 A4 范围内，增幅不超过 1% 时跳过。自动放大上限为 320 DPI，仍受原有像素边长限制。显式指定更高 DPI 时不会因自动上限而降采样。扫描页根据图像像素数和实际放置尺寸限制放大，忽略不可见文字和单个简单边框。检查最多 256 个对象和 15 层 Form。空页或超出检查预算时沿用基础 DPI。放大可能增加耗时和内存占用。
+
+### 长页 PDF 预处理
+
+```python
+from pathlib import Path
+from rapid_doc import prepare_long_page_pdf
+
+result = prepare_long_page_pdf(Path("webpage.pdf").read_bytes())
+pdf_bytes = result.pdf_bytes
+```
+
+将 `pdf_bytes` 交给原有 Python 解析入口。`page_mappings` 记录输出页、源页和从源页顶部向下的点坐标区间，页索引从零开始。`prepared` 为 `False` 时，返回原件字节和 `reason`。
+
+当前支持可验证的矢量切分，以及兼容的整页单图 PDF 提取。单图切片使用无损编码，页宽和源页点坐标保持一致。拆分页保留普通外部链接，其他 URI 方案计入 `omitted_links`。带表单、目录书签或内部跳转等未支持结构的文档沿用原件。
+
+矢量切分支持配对正确的段落及页眉页脚标记，可保留内联语言和内容编号。依赖结构树、图层、替代文本或命名属性的标记仍按所选策略回退。
+
+`native_strategy="auto"` 优先使用上述方式，矢量切分失败时尝试条带渲染。`native_strategy="raster"` 可直接对符合条件的长页使用条带渲染。默认 `"vector"`。条带渲染默认 144 DPI，宽度最多 1440 像素，可用 `raster_dpi` 指定 DPI。切分位置必须有贯穿全宽的近白空带，找不到安全切点时返回原件。
+
+栅格分页通过 OCR 解析文字，映射中的 `strategy` 为 `"render_page"`。自动回退会在 `fallback_reason` 中记录矢量失败的原因。
+
+将分页结果直接传入 Python 的 `RapidDoc` 可在 `auto` 模式下逐页选择解析方式。渲染页和整页单图切片走 OCR，其他页分别根据文字和图像证据判断。也可以在同一批次中传入分页结果和普通文件。页范围使用分页后的页索引。
+
+```python
+from rapid_doc import RapidDoc
+
+parsed = RapidDoc()(result, parse_method="auto")
+```
+
+在 Python 和 Rust 的电子 PDF 文本提取路径中，若 PDFium 明确标记了非空白字符的 Unicode 映射错误，程序会把受影响的普通横向文字框送入后置 OCR。裁图不可用、对比度不足、识别内容为空或置信度低于 0.8 时保留原文。此规则不覆盖独立的表格识别、竖排文字或直接采用 DocVortex 原生文本的块。
+
+传入 PDF 字节仍使用原有的文档级判断。显式指定 `txt` 或 `ocr` 时使用指定模式。
+
+Rust SDK 用 `paginate_long_page_pdf` 准备长页 PDF。默认使用 `LongPageStrategy::Vector`，保留文字层并校验字符坐标。`Auto` 优先无损切分符合条件的整页单图 PDF，并对其他长页尝试矢量分页，失败时重试栅格分页。`Raster` 直接生成图像切片。普通页沿用原页内容。
+
+```rust
+use rapiddoc::pagination::{paginate_long_page_pdf, LongPagePaginationOptions, LongPageStrategy};
+use rapiddoc::ParseOptions;
+use rapiddoc_core::Limits;
+
+let options = LongPagePaginationOptions {
+    strategy: LongPageStrategy::Auto,
+    ..Default::default()
+};
+let result = paginate_long_page_pdf(pdfium_library, pdf_bytes, &options, &Limits::default())?;
+let parsed = engine.parse_prepared_pdf(&result, &ParseOptions::default(), &mut |_| Ok(()))?;
+```
+
+`page_mappings` 记录实际分页策略和源坐标。未能分页时，`pdf_bytes` 为原件，`reason` 说明原因。解析阶段的 `auto` 逐页选择原生文字或 OCR，结果记录在 `metadata["page_text_routes"]`。
+
+单图无损提取支持铺满页面、等比例放置的 8 位 RGB 或灰度图像，接受无压缩、Flate 和符合条件的 JPEG。切片沿贯穿全宽的近白空带切分，`strategy` 为 `extract_image`，解析时走 OCR。多张图、裁剪或文字叠层由其他分页路径处理。
+
+Rust 入口按同样的空带规则分页，保留普通页和可映射的外部链接。带未支持结构或无安全切点时，`reason` 说明原因，`pdf_bytes` 指向原件。
+
+### 长图预处理
+
+```python
+from pathlib import Path
+from rapid_doc import prepare_image_pdf
+
+result = prepare_image_pdf(Path("screenshot.png").read_bytes(), dpi=200)
+pdf_bytes = result.pdf_bytes
+```
+
+Python 的 `prepare_image_pdf` 对至少 400 万像素、满足长图比例的常规 8 位非交错 RGB、RGBA 和灰度 PNG 自动分带解码。透明部分按白底合成。解码过程中会临时写入每像素 3 字节的 RGB 数据，返回前关闭临时文件。带 ICC、EXIF、调色板或特殊附加块的输入沿用整图解码。两条路径都受原有 6400 万像素上限约束。
+
+长图仅在贯穿全宽的近白色空带切分。`source_y_ranges_px` 记录转正后图片的像素行区间，切片保留归一化后的 RGB 像素。找不到安全切点时保留整图为一页，`reason` 为 `no_safe_cut`。
+
 #### 0、环境变量
+
+推理和模型下载优先读取 `RAPID_DOC_DEVICE_MODE`。未设置、空字符串或仅含空白时，兼容读取 `MINERU_DEVICE_MODE`。两者都没有值时沿用原有默认逻辑。
+
+RapidDoc 创建的 CPU 推理会话默认关闭线程忙等，减少等待任务时的 CPU 占用。Python 版可在模型的 `engine_cfg` 中设置 `cpu_spinning=True` 重新开启。外部传入的会话和 RapidOCR 已有的会话沿用原配置。Rust Python 绑定可传入 `RapidDoc(cpu_spinning=True)`。在 `auto` 模式下，该选项只作用于 CPU 会话，不改变 GPU 选择。升级后旧的自动校准缓存会失效，首次使用会重新校准。
+
 ```bash
-# 用于指定推理设备。支持cpu/cuda/cuda:0/npu等设备类型
-os.environ['MINERU_DEVICE_MODE'] = "cpu"
+# auto 按运行库选择 GPU，初始化失败回退 CPU。也可指定 cpu、cuda:0、dml:0、webgpu、npu:0。
+os.environ['RAPID_DOC_DEVICE_MODE'] = "cpu"
+
+# auto 选中 DirectML 或 WebGPU 时，首次输入各预热一次，再各计时一次。
+# 任一耗时低于 5 ms，或 GPU 耗时在 CPU 的 65% 到 125% 之间时，再各测两次取中位数。
+# 输出不一致、GPU 探测失败或节省时间不超过 10% 时使用 CPU。
+# PP-DocLayoutV4 比较解码后的框、类别、阅读顺序、方向、置信度和多边形。遇到空白页时推迟校准。
+# PP-FormulaNet 在 DirectML 和 WebGPU 下只校准编码器，循环解码由 CPU 执行。
+# 校准只反映首次输入和当时的负载。输入尺寸变化大时，可显式指定设备。
+# DirectML 自动校准时，超过识别模型标准宽度的 OCR 输入直接用 CPU，避免逐宽度编译。
+# 为避免 DirectML 释放一个会话导致其他会话崩溃，首次校准淘汰的 DirectML 会话会随模型保留。
+# 后续进程命中 CPU 决策时不会创建对应 GPU 会话。
+# os.environ['RAPID_DOC_CALIBRATION'] = "0"  # 禁用校准和缓存读取
+# 缓存只写入决策、计时或不一致原因，不保存输入和输出。换目录后可重新校准。
+# os.environ['RAPID_DOC_CALIBRATION_DIR'] = r'D:\rapid_doc\calibration'
 
 # 模型文件存储目录。如果不设置会默认下载到rapid_doc项目里面
 os.environ['RAPID_MODELS_DIR'] = r'D:\CodeProjects\doc\RapidAI\models'
@@ -32,22 +123,21 @@ os.environ['USE_DOC_ORIENTATION_CLASSIFY'] = "true"
 ```
 #### 1、使用gpu推理
 ```bash
-# 在安装完 rapid_doc 之后，卸载 cpu 版的 onnxruntime
-pip uninstall onnxruntime
-# 这里一定要确定onnxruntime-gpu与GPU对应
-# 可参见https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements
-pip install onnxruntime-gpu
+# 新环境直接选择 GPU extra，不会自动安装 CPU 版 Runtime
+pip install "rapid-doc[gpu]"
+# CUDA/cuDNN 对应要求：
+# https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements
 ```
 ```python
 # 在 Python 中指定 GPU（必须在导入 rapid_doc 之前设置）
 import os
 # 使用默认 GPU（cuda:0）
-os.environ['MINERU_DEVICE_MODE'] = "cuda"
+os.environ['RAPID_DOC_DEVICE_MODE'] = "cuda"
 # 或指定 GPU 编号，例如使用第二块 GPU（cuda:1）
-os.environ['MINERU_DEVICE_MODE'] = "cuda:1"
+os.environ['RAPID_DOC_DEVICE_MODE'] = "cuda:1"
 
 # paddleocr-vl模型配置
-os.environ['PADDLEOCRVL_VERSION'] = "v1.5"
+os.environ['PADDLEOCRVL_VERSION'] = "v1.8"  # 支持 v1、v1.5、v1.6、v1.8，须与服务版本一致
 os.environ['PADDLEOCRVL_VL_REC_BACKEND'] = "vllm-server"
 os.environ['PADDLEOCRVL_VL_VL_REC_SERVER_URL'] = "http://localhost:8118/v1"
 ```
@@ -57,6 +147,9 @@ os.environ['PADDLEOCRVL_VL_VL_REC_SERVER_URL'] = "http://localhost:8118/v1"
 |  参数名   |   说明    |         默认值         | 备注 |
 | :-------: |:-------:|:-------------------:|:--:|
 | model_type |   模型    | PP_DOCLAYOUTv3 |  |
+| docvortex_mode | 内置 PDF 规则解析 | off | rule：原生优先，失败回退 model_type；rule_plus_s：额外补公式/印章；无需安装外部 DocVortex |
+| docvortex_min_text_coverage | Python / Rust 原生纯文字页覆盖率下限 | 0 | 默认关闭。可试用 0.9。仅在配置 PP 回退时生效，按字符中心采样，PP 需至少多覆盖 5 个百分点且无明显碎片化才替换原生结果。含表格、图片或公式的原生版面不参与。 |
+| docvortex_layout_diagnostics | 记录原生版面的公式裁片冲突 | False | `rule` 模式可开启。Python 的 `rule_plus_s` 也支持。诊断仅用于日志和 Rust 的布局路由元数据 |
 | layout_shape_mode |  版面框形状  | PP_DOCLAYOUTv3 | "rect" / "auto" |
 | conf_thresh  |   阈值    |     0.5（_S为0.2）     |  |
 | batch_num |  批处理大小  |          1          |  |
@@ -81,7 +174,7 @@ layout_config = {
 |        参数名        |            说明            |                      默认值                      |                                             备注                                              |
 |:-----------------:|:------------------------:|:---------------------------------------------:|:-------------------------------------------------------------------------------------------:|
 |   custom_model    |          自定义模型           |                                               |                                                                                             |
-|    engine_type    |       det和rec的推理引擎       |           OPENVINO（cpu）、TORCH（gpu）            |      
+|    engine_type    |       det和rec的推理引擎       |           ONNXRUNTIME            |      
 |   use_det_mode    | 文本检测框模式：auto（默认）、txt、ocr |                     auto                      | 1、txt只会从pypdfium2获取文本框，保留pdf中的图片<br/>2、ocr只会从OCR-det获取文本框<br/>3、auto先从pypdfium2获取文本框，提取不到再使用OCR-det提取 |
 | Det.rec_batch_num |         rec批处理大小         |                       1                       |                                                                                             |
 > [ocr_config想更深入了解，请移步rapidocr config.yaml参数解释](https://rapidai.github.io/RapidOCRDocs/install_usage/api/RapidOCR/)
@@ -101,7 +194,7 @@ ocr_config = {
     # "Rec.model_type": OCRModelType.SERVER,
 
     # 新增的自定义参数
-    # "engine_type": OCREngineType.TORCH, # 统一设置推理引擎
+    # "engine_type": OCREngineType.ONNXRUNTIME, # 统一设置推理引擎
     # "Det.rec_batch_num": 1, # Det批处理大小
 
     # "use_det_mode": 'auto' # 文本检测框模式：auto（默认）、txt、ocr
@@ -114,10 +207,10 @@ ocr_config = {
 |:-----------------:|:-------:|:--------------------:|:---------------------------------:|
 |   custom_model    |  自定义模型  |  |                                   |
 |    model_type     |   模型    | PP_FORMULANET_PLUS_M |                                   |
-|    engine_type    |  推理引擎   | ONNXRUNTIME（cpu）、TORCH（gpu） |  torch仅支持PP_FORMULANET_PLUS_M模型   |
+|    engine_type    |  推理引擎   | ONNXRUNTIME |                                   |
 |   formula_level   | 公式识别等级  |          0           | 公式识别等级，默认为0，全识别。1:仅识别行间公式，行内公式不识别 |
 |     batch_num     |  批处理大小  |          1           |                                   |
-| model_dir_or_path |  模型路径   |         None         |                 不设置自动下载                  |
+| model_dir_or_path |  模型路径   |         None         |              不设置自动下载              |
 |  dict_keys_path   | yml字典路径 |         None         |         torch推理使用，不设置自动下载         |
 示例：
 
@@ -139,14 +232,15 @@ formula_config = {
 |                 custom_model                 |           自定义模型           |                                |                                                               |
 |                  force_ocr                   |       表格文字是否强制使用ocr       |             False              |            根据 parse_method 来判断是否需要ocr还是从pdf中直接提取文本            |
 |              skip_text_in_image              |       是否跳过表格里图片中的文字       |              True              |                  如表格单元格中嵌入的图片、图标、扫描底图等，里面的文字                  |
+|              rule_table_engine              | 内置规则表格引擎 | docvortex | docvortex：迁入的原生表格；pdfium：原有 PDFium 规则实现 |
 |                use_rule_table                |     优先基于 PDFium 规则解析      |             True              |          非 OCR PDF 的高置信度有线表格优先使用 PDFium 原生字符与矢量线解析            |
-|           rule_table_score_threshold         | 规则 HTML 低于该分数时回退当前配置的表格模型 |             0.90              | 需要手动安装（pip install img2table），基于opencv识别准确度不如使用模型，但是速度很快，默认关闭 |
-|                use_img2table                 |   是否优先使用img2table库提取表格    |             False              | 需要手动安装（pip install img2table），基于opencv识别准确度不如使用模型，但是速度很快，默认关闭 |
-|                  model_type                  |            模型             |        UNET_SLANET_PLUS        |                 有线表格使用unet，无线表格使用slanet_plus                  |
-|                 engine_type                  |           推理引擎            | OPENVINO（cpu）、ONNXRUNTIME（gpu） |                             None                              |  torch仅支持UNITABLE模型   |
+|           rule_table_score_threshold         | 规则 HTML 低于该分数时回退当前配置的表格模型 |             0.90              | 原生规则表格低于阈值时回退当前配置的表格模型 |
+| model_type | 表格结构模型 | lynxtsr | LynxTSR FP32，可显式选择 unet_slanet_plus 等模型 |
+| lynxtsr_ocr_refine | 跨列文字拆分和空单元格补识别 | True | 使用 LynxTSR 时生效 |
+|                 engine_type                  |           推理引擎            | ONNXRUNTIME |                             None                              |  torch仅支持UNITABLE模型   |
 |                 use_word_box                 |        使用单字坐标匹配单元格        |              False              |                                                               |
 |              use_compare_table               |   启用表格结果比较（同时跑有线/无线并比对）   |             False              |       如果开启，分类判断为有线表格时，也会用无线表格模型识别，然后比较两个模型选择有效单元格识别结果多的       |
-|             table_formula_enable             |          表格内公式识别          |              True              |                                                               |
+|             table_formula_enable             |          表格内公式识别          |              True              | Python 和 Rust 会在公式识别前复用表格方向判断，将确认旋转的表内公式裁图转正；单元格匹配使用同步旋转后的公式坐标，原页坐标保持不变。 |
 |              table_image_enable              |          表格内图片识别          |              True              |                                                               |
 |            extract_original_image            |        是否提取表格内原始图片        |             False              |                                                               |
 |              model_dir_or_path               |           模型地址            |              None              |                 单个模型使用。如SLANET_PLUS、UNITABLE                  |
@@ -168,10 +262,10 @@ table_config = {
     # "force_ocr": False, # 表格文字，是否强制使用ocr，默认 False 根据 parse_method 来判断是否需要ocr还是从pdf中直接提取文本
     # 注：文字版pdf可以使用pypdfium2提取到表格内图片，扫描版或图片需要使用PP_DOCLAYOUT_PLUS_L/PP_DOCLAYOUTv2/PP_DOCLAYOUTv3版面识别模型，才能识别到表格内的图片
     # "skip_text_in_image": True, # 是否跳过表格里图片中的文字（如表格单元格中嵌入的图片、图标、扫描底图等）
-    # "use_img2table": False, # 是否优先使用img2table库提取表格，需要手动安装（pip install img2table），基于opencv识别准确度不如使用模型，但是速度很快，默认关闭
 
     # "model_type": TableModelType.SLANETPLUS,
-    # "model_type": TableModelType.UNET_SLANET_PLUS,  # （默认） 有线表格使用unet，无线表格使用slanet_plus
+    # "model_type": TableModelType.LYNXTSR,  # 默认
+    # "model_type": TableModelType.UNET_SLANET_PLUS,  # 有线表格使用unet，无线表格使用slanet_plus
     # "model_type": TableModelType.UNET_UNITABLE, # 有线表格使用unet，无线表格使用unitable
     # "model_type": TableModelType.UNITABLE,
     # "model_dir_or_path": "", #单个模型使用。如SLANET_PLUS、UNITABLE
@@ -209,12 +303,24 @@ checkbox_config = {
 | :-------: |:------:|:-----:|:-----------------------------------------:|
 | extract_original_image |  是否提取原始图片  | False | 使用 pypdfium2 提取原始图片。截图可能导致清晰度降低和边界丢失，默认关闭 |
 | extract_original_image_iou_thresh |  原始图片和版面识别的图片，bbox重叠度  |  0.9  |  |
+| ocr_enable | 是否提取图片内文字 | False | 适用于原版 Python 的文字版和扫描版 PDF。近整页的扫描底图仍走正文识别。 |
+
+通过 `RapidDoc(image_config={"ocr_enable": True})` 开启图片文字提取。有识别结果时，多模态 Markdown 会在对应图片下方输出标题为 `text_image` 的折叠区，结构化结果会在对应图片中保存 `image_text`。图中文字按行输出，同行从左到右排列。图注单独保留。
+
+直接使用底层接口时，把同一份 `image_config` 传给 `pipeline_doc_analyze` 和 `pipeline_result_to_middle_json`。图片 OCR 在分析阶段执行。
 示例：
 ```python
 from rapid_doc.backend.pipeline.model_json_to_middle_json import result_to_middle_json as pipeline_result_to_middle_json
 image_config = {
+    "ocr_enable": True, # 提取图片内文字，默认 False
     "extract_original_image": True, # 是否提取原始图片（使用 pypdfium2 提取原始图片。截图可能导致清晰度降低和边界丢失，默认关闭）
     "extract_original_image_iou_thresh": 0.5, # 原始图片和版面识别的图片，bbox重叠度，默认0.9
 }
 middle_json = pipeline_result_to_middle_json(model_list, images_list, pdf_dict, image_writer, _lang, _ocr_enable, p_formula_enable, ocr_config=ocr_config, image_config=image_config)
 ```
+
+### Office 原生解析
+
+doc/docx、xls/xlsx（含 xlsm）、ppt/pptx 统一使用内置解析器，支持路径、bytes、二进制流、URL 和批处理。已有扩展名用作分派依据；无扩展名时优先识别 OOXML/OLE 结构。不会自动调用 LibreOffice 转为新版 Office。旧 converter、标签字符串 spans、fasttext 接口和 docvortex extra 已删除。
+
+DOC 以 section 分页、XLS 以可见 sheet 分页、PPT 以 slide 分页；不恢复 Word 的打印分页，也不重新计算 Excel 公式。加密文件明确报错，损坏/缺失内容/资源超限由解析器抛出错误。迁移来源及测试见 [迁移记录](migrations/docvortex-baseline.md)。

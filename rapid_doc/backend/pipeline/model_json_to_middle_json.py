@@ -3,7 +3,11 @@
 模型输出转换为中间 JSON 格式
 """
 import os
+import re
+from contextlib import nullcontext
+from loguru import logger
 from tqdm import tqdm
+from rapid_doc.backend.utils.html_image_utils import replace_inline_base64_img_src
 
 from rapid_doc.backend.utils.utils import cross_page_table_merge
 from rapid_doc.model.custom import CustomBaseModel
@@ -11,10 +15,11 @@ from rapid_doc.utils.char_utils import full_to_half
 from rapid_doc.utils.config_reader import get_device, get_formula_enable
 from rapid_doc.backend.pipeline.model_init import AtomModelSingleton
 from rapid_doc.backend.pipeline.para_split import para_split
+from rapid_doc.backend.pipeline.page_orientation import upright_page, restore_page_coordinates
 from rapid_doc.utils.block_pre_proc import prepare_block_bboxes, process_groups
 from rapid_doc.utils.block_sort import sort_blocks_by_bbox
 from rapid_doc.utils.cut_image import cut_image_and_table
-from rapid_doc.utils.enum_class import BlockType, ContentType
+from rapid_doc.utils.enum_class import BlockType, CategoryId, ContentType
 from rapid_doc.utils.model_utils import clean_memory
 from rapid_doc.backend.pipeline.pipeline_magic_model import MagicModel
 from rapid_doc.utils.ocr_utils import OcrConfidence
@@ -60,8 +65,22 @@ def page_model_info_to_page_info(
     page_pil_img = image_dict["img_pil"]
     page_img_md5 = bytes_md5(page_pil_img.tobytes())
     page_w, page_h = map(int, page_dict['size'])
+
+    # 原生表格的单元格图片与普通 PDF 图片使用同一输出目录。
+    for item in page_model_info['layout_dets']:
+        markup = item.get('html', '')
+        if 'data:image/' in markup:
+            image_dir = os.path.basename(str(getattr(image_writer, '_parent_dir', 'images')))
+            item['html'] = replace_inline_base64_img_src(
+                markup, image_writer, page_index, image_path_prefix=f'{image_dir}/' if image_dir else '')
     
     magic_model = MagicModel(page_model_info, scale)
+    unassigned_text = [
+        {"text": item["text"], "bbox": item["bbox"], "score": item["score"]}
+        for item in page_model_info["layout_dets"]
+        if item.get("unassigned_text") and item["category_id"] == CategoryId.OcrText
+        and item.get("text", "").strip()
+    ]
     
     # 图像配置
     extract_original_image = image_config.get("extract_original_image", False) if image_config else False
@@ -140,7 +159,7 @@ def page_model_info_to_page_info(
     # 过滤 spans
     spans = remove_outside_spans(spans, all_bboxes, all_discarded_blocks)
     spans, _ = remove_overlaps_low_confidence_spans(spans)
-    spans, _ = remove_overlaps_min_spans(spans) #  删除重叠spans中较小的那些
+    spans, _ = remove_overlaps_min_spans(spans, blocks=all_bboxes, page_area=page_w * page_h)
     
     # 根据 OCR 模式处理 spans
     if use_vl_ocr:
@@ -157,7 +176,7 @@ def page_model_info_to_page_info(
     fix_discarded_blocks = fix_discarded_block(discarded_block_with_spans)
     
     # 检查是否有有效的 bbox
-    if len(all_bboxes) == 0 and len(fix_discarded_blocks) == 0:
+    if not all_bboxes and not fix_discarded_blocks and not unassigned_text:
         return None
     
     # 对 image/table/interline_equation 截图
@@ -180,6 +199,8 @@ def page_model_info_to_page_info(
     
     # 构造 page_info
     page_info = make_page_info_dict(sorted_blocks, page_index, page_w, page_h, fix_discarded_blocks)
+    if unassigned_text:
+        page_info["unassigned_text"] = unassigned_text
     
     return page_info
 
@@ -249,6 +270,8 @@ def _append_formula_number_tag(equation_block, formula_number_block):
     if not formula:
         return False
 
+    if "\\tag{" in formula:
+        return f"\\tag{{{tag_content}}}" in formula
     equation_span["content"] = f"{formula}\\tag{{{tag_content}}}"
     return True
 
@@ -283,6 +306,32 @@ def _optimize_formula_number_blocks(pdf_info_list):
             ):
                 continue
 
+            # Reading order may put a paragraph between a displayed equation
+            # and its right-aligned number. Pair by the shared horizontal row.
+            number_box = block["bbox"]
+            page_width = page_info.get("page_size", [0])[0]
+            row_equations = []
+            for candidate in blocks:
+                if candidate.get("type") != BlockType.INTERLINE_EQUATION:
+                    continue
+                equation_box = candidate["bbox"]
+                overlap = max(0, min(number_box[3], equation_box[3])
+                              - max(number_box[1], equation_box[1]))
+                min_height = min(number_box[3] - number_box[1],
+                                 equation_box[3] - equation_box[1])
+                gap = max(0, number_box[0] - equation_box[2])
+                if (min_height > 0 and overlap / min_height >= 0.5
+                        and number_box[0] >= equation_box[0]
+                        and gap <= 0.4 * page_width):
+                    row_equations.append(candidate)
+            if row_equations:
+                closest = min(row_equations, key=lambda candidate: abs(
+                    (candidate["bbox"][1] + candidate["bbox"][3])
+                    - (number_box[1] + number_box[3])
+                ))
+                if _append_formula_number_tag(closest, block):
+                    continue
+
             if not _extract_text_from_block(block):
                 continue
 
@@ -290,6 +339,61 @@ def _optimize_formula_number_blocks(pdf_info_list):
             optimized_blocks.append(block)
 
         page_info["preproc_blocks"] = optimized_blocks
+
+
+_STANDALONE_FORMULA_NUMBER = re.compile(r"\(\s*([0-9]{1,4})\s*\)")
+_NUMERIC_FORMULA_TAG = re.compile(r"\\tag\{([0-9]{1,4})\}\s*$")
+
+
+def _recover_ocr_formula_numbers(page_info):
+    """Recover a detached number in a single column using an existing preceding tag."""
+    blocks = page_info["preproc_blocks"]
+    page_width = page_info["page_size"][0]
+    remove = set()
+    previous_tag = None
+    for i, equation in enumerate(blocks):
+        if equation["type"] != BlockType.INTERLINE_EQUATION:
+            continue
+        span = _get_interline_equation_span(equation)
+        content = span.get("content", "") if span else ""
+        anchor = previous_tag
+        match = _NUMERIC_FORMULA_TAG.search(content)
+        # Use recognized tags as anchors. A recovered tag cannot seed another recovery.
+        previous_tag = (int(match[1]), equation["bbox"]) if match else None
+        if not anchor or not content or "\\tag{" in content or i + 2 >= len(blocks):
+            continue
+        number, prose = blocks[i + 1:i + 3]
+        if (number["type"] != BlockType.TEXT or prose["type"] != BlockType.TEXT
+                or len(number.get("lines", ())) != 1 or len(_extract_text_from_block(prose)) < 8):
+            continue
+        spans = number["lines"][0].get("spans", ())
+        if not spans or any(span.get("type") != ContentType.TEXT for span in spans):
+            continue
+        label = _STANDALONE_FORMULA_NUMBER.fullmatch(full_to_half(_extract_text_from_block(number)))
+        if not label or int(label[1]) != anchor[0] + 1:
+            continue
+        eq_left, eq_top, eq_right, eq_bottom = equation["bbox"]
+        nx, ny, nr, nb = number["bbox"]
+        px, py, pr, _ = prose["bbox"]
+        height = nb - ny
+        eq_center = (eq_left + eq_right) / 2
+        anchor_box = anchor[1]
+        anchor_center = (anchor_box[0] + anchor_box[2]) / 2
+        if (
+            height > 0 and 0 < nr - nx <= 3 * height
+            and pr - px >= 0.55 * page_width
+            and abs(eq_center - page_width / 2) <= 0.12 * page_width
+            and abs(anchor_center - eq_center) <= 0.15 * page_width
+            and anchor_box[3] <= eq_top
+            and 0 < ny - eq_bottom <= 1.6 * height
+            and 0 < py - nb <= 2.5 * height
+            and 0.15 * height <= nx - px <= 1.5 * height
+            and nr < eq_center
+            and _append_formula_number_tag(equation, number)
+        ):
+            remove.add(i + 1)
+    if remove:
+        page_info["preproc_blocks"] = [block for i, block in enumerate(blocks) if i not in remove]
 
 
 def result_to_middle_json(
@@ -313,7 +417,7 @@ def result_to_middle_json(
         page_dict_list: PDF 页面字典列表
         image_writer: 图像写入器
         lang: 语言
-        ocr_enable: 是否启用 OCR
+        ocr_enable: 整份文档的 OCR 标志，或按当前批次页序排列的标志元组
         formula_enabled: 是否启用公式识别
         ocr_config: OCR 配置
         image_config: 图像配置
@@ -337,17 +441,28 @@ def result_to_middle_json(
         ocr_config=ocr_config,
     )
     use_vl_ocr = isinstance(ocr_model, CustomBaseModel)
+    rotated_pages = {}
     
     try:
         for page_index, page_model_info in tqdm(enumerate(model_list), total=len(model_list), desc="Processing pages"):
             page_dict = page_dict_list[page_index]
             image_dict = images_list[page_index]
+            page_ocr_enabled = ocr_enable[page_index] if isinstance(ocr_enable, tuple) else ocr_enable
 
-            page_info = page_model_info_to_page_info(
-                page_model_info, image_dict, page_dict, image_writer, page_index + batch_idx * pdf_pages_batch,
-                ocr_enable=ocr_enable, formula_enabled=formula_enabled,
-                image_config=image_config, use_vl_ocr=use_vl_ocr
-            )
+            turns = page_model_info.get("page_info", {}).get("_layout_quarter_turns", 0)
+            image_context = nullcontext()
+            if turns:
+                rotated_pages[page_index] = (tuple(map(int, page_dict["size"])), turns)
+                image, page_dict = upright_page(image_dict["img_pil"], page_dict, turns)
+                image_context = image
+                image_dict = {**image_dict, "img_pil": image}
+
+            with image_context:
+                page_info = page_model_info_to_page_info(
+                    page_model_info, image_dict, page_dict, image_writer, page_index + batch_idx * pdf_pages_batch,
+                    ocr_enable=page_ocr_enabled, formula_enabled=formula_enabled,
+                    image_config=image_config, use_vl_ocr=use_vl_ocr
+                )
 
             if page_info is None:
                 page_w, page_h = map(int, page_dict['size'])
@@ -378,12 +493,19 @@ def result_to_middle_json(
         _post_process_ocr(middle_json, lang, ocr_config)
     
     _optimize_formula_number_blocks(middle_json["pdf_info"])
+    for i, page_info in enumerate(middle_json["pdf_info"]):
+        page_ocr_enabled = ocr_enable[i] if isinstance(ocr_enable, tuple) else ocr_enable
+        if page_ocr_enabled:
+            _recover_ocr_formula_numbers(page_info)
     
     # 分段处理
     para_split(middle_json["pdf_info"])
     
     # 表格跨页合并
     cross_page_table_merge(middle_json["pdf_info"])
+
+    for page_index, (original_size, turns) in rotated_pages.items():
+        restore_page_coordinates(middle_json["pdf_info"][page_index], original_size, turns)
     
     # 清理内存
     if os.getenv('MINERU_DONOT_CLEAN_MEM') is None:
@@ -419,19 +541,28 @@ def _post_process_ocr(middle_json, lang, ocr_config):
                     span.pop('np_img')
     
     if img_crop_list:
-        atom_model_manager = AtomModelSingleton()
-        ocr_model = atom_model_manager.get_atom_model(
-            atom_model_name='ocr',
-            lang=lang,
-            ocr_config=ocr_config,
-        )
-        
-        ocr_res_list = ocr_model.ocr(img_crop_list, det=False, tqdm_enable=True)[0]
+        try:
+            ocr_model = AtomModelSingleton().get_atom_model(
+                atom_model_name='ocr',
+                lang=lang,
+                ocr_config=ocr_config,
+            )
+            ocr_res_list = ocr_model.ocr(img_crop_list, det=False, tqdm_enable=True)[0]
+        except (FileNotFoundError, ImportError, RuntimeError) as exc:
+            if not all(s.get("_repair_native") and s.get("content", "").strip() for s in need_ocr_list):
+                raise
+            logger.warning("Local OCR unavailable, keeping native PDF text: {}", exc)
+            for span in need_ocr_list:
+                span.pop("_repair_native")
+            return
         
         assert len(ocr_res_list) == len(need_ocr_list), \
             f'ocr_res_list: {len(ocr_res_list)}, need_ocr_list: {len(need_ocr_list)}'
         
         for span, (ocr_text, ocr_score) in zip(need_ocr_list, ocr_res_list):
+            # A local repair carries its native text until OCR gives a usable replacement.
+            if span.pop("_repair_native", False) and not (ocr_score >= 0.8 and ocr_text and ocr_text.strip()):
+                continue
             if ocr_score > OcrConfidence.min_confidence:
                 span['content'] = ocr_text
                 span['score'] = float(f"{ocr_score:.3f}")

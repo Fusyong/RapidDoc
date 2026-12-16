@@ -1,13 +1,14 @@
 # Copyright (c) Opendatalab. All rights reserved.
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 
-from rapid_doc.backend.pipeline.pipeline_middle_json_mkcontent import merge_para_with_text
+from rapid_doc.utils.cell_boundary import continues_cell
 from rapid_doc.utils.char_utils import full_to_half
 from rapid_doc.utils.enum_class import BlockType, SplitFlag
+from rapid_doc._vendor.docvortex_core.foundation._text import is_hyphen_at_line_end, resolve_text_line_boundary
 
 
 CONTINUATION_END_MARKERS = [
@@ -17,6 +18,7 @@ CONTINUATION_END_MARKERS = [
     "(continued)",
     "(cont.)",
     "(cont’d)",
+    "(cont’d.)",
     "(…continued)",
     "续表",
 ]
@@ -196,7 +198,15 @@ def _find_table_body_span(table_block):
 
 def _is_continuation_caption(caption_block) -> bool:
     """判断 caption 文本是否带有续表标记。"""
+    from rapid_doc.backend.pipeline.pipeline_middle_json_mkcontent import merge_para_with_text
+
     caption_text = full_to_half(merge_para_with_text(caption_block).strip()).lower()
+    caption_text = caption_text.replace("cont'd", "cont’d")
+    for marker in ("续表", "续上表", "continued", "cont.", "cont’d"):
+        if caption_text.startswith(marker):
+            suffix = caption_text[len(marker):]
+            if not marker[0].isascii() or not suffix or not suffix[0].isalpha():
+                return True
     return (
         any(caption_text.endswith(marker.lower()) for marker in CONTINUATION_END_MARKERS)
         or any(marker.lower() in caption_text for marker in CONTINUATION_INLINE_MARKERS)
@@ -308,6 +318,9 @@ def _build_table_state(table_block, max_header_rows: int = MAX_HEADER_ROWS) -> T
     if body_span is None:
         return None
 
+    if body_span.get('text_fallback'):
+        return None
+
     html = body_span.get("html", "")
     if not html:
         return None
@@ -397,7 +410,7 @@ def calculate_visual_columns(row):
     return len(cells)
 
 
-def _scan_row_visual_sources(rows, target_row_index: int) -> tuple[dict[int, tuple[int, int]], int]:
+def _scan_row_visual_sources(rows, target_row_index: int, initial_occupied=None) -> tuple[dict[int, tuple[int, int]], int]:
     """扫描到目标行，记录每个视觉列当前由哪个源单元格占据。"""
     if target_row_index < 0:
         target_row_index += len(rows)
@@ -405,7 +418,8 @@ def _scan_row_visual_sources(rows, target_row_index: int) -> tuple[dict[int, tup
         return {}, 0
 
     # occupied[row_idx][col_idx] = (source_row_idx, source_cell_idx)
-    occupied: dict[int, dict[int, tuple[int, int]]] = {}
+    occupied = {row: {col: (-1, -1) for col in cols}
+                for row, cols in (initial_occupied or {}).items()}
     total_cols = 0
 
     for r_idx in range(target_row_index + 1):
@@ -719,6 +733,48 @@ def adjust_table_rows_colspan(
                 last_cell["colspan"] = str(current_last_span + cols_diff)
 
 
+def _align_rendered_column_grid(source_state, reference_state, source_row_idx, reference_row_idx):
+    """Map matching rendered boundary cells to one logical grid, including rowspans."""
+    def boundaries(rows, row_idx):
+        occupied, total = _scan_row_visual_sources(rows, row_idx)
+        if not total or len(occupied) != total:
+            return None
+        return [0] + [col for col in range(1, total)
+                      if occupied[col] != occupied[col-1]] + [total]
+
+    source = boundaries(source_state.rows, source_row_idx)
+    reference = boundaries(reference_state.rows, reference_row_idx)
+    if (source is None or reference is None or len(source) != len(reference)
+            or source[-1] != source_state.total_cols
+            or reference[-1] != reference_state.total_cols):
+        return False
+    mapping = dict(zip(source, reference))
+    occupied = {}
+    updates = []
+    # Compute every original placement before changing spans: later rows may
+    # inherit the very cells whose widths are being expanded.
+    for row_idx, row in enumerate(source_state.rows):
+        row_occupied = occupied.setdefault(row_idx, set())
+        col = 0
+        for cell in row.find_all(["td", "th"]):
+            while col in row_occupied:
+                col += 1
+            end = col + int(cell.get("colspan", 1))
+            if col not in mapping or end not in mapping:
+                return False
+            updates.append((cell, mapping[end] - mapping[col]))
+            for target in range(row_idx, row_idx + int(cell.get("rowspan", 1))):
+                occupied.setdefault(target, set()).update(range(col, end))
+            col = end
+    for cell, colspan in updates:
+        if colspan > 1:
+            cell["colspan"] = str(colspan)
+        else:
+            cell.attrs.pop("colspan", None)
+    _refresh_table_state_metrics(source_state)
+    return True
+
+
 def _cell_has_semantic_content(cell) -> bool:
     """判断单元格是否仍包含用户可见的语义内容。"""
     if cell is None:
@@ -732,51 +788,52 @@ def _cell_has_semantic_content(cell) -> bool:
     )
 
 
-def _row_has_semantic_content(row) -> bool:
-    """判断整行是否仍保留未并回的语义内容。"""
-    return any(_cell_has_semantic_content(cell) for cell in row.find_all(["td", "th"]))
+_CELL_TEXT_INLINE_TAGS = frozenset({
+    "a", "abbr", "b", "bdi", "bdo", "big", "cite", "del", "em", "font",
+    "i", "ins", "mark", "s", "small", "span", "strike", "strong", "sub", "sup", "u",
+})
 
 
-def _insert_cell_before_visual_column(rows, target_row_index: int, start_vcol: int, cell) -> None:
-    """将单元格插入到目标行中对应视觉列之前。"""
-    target_row = rows[target_row_index]
-    target_cells = target_row.find_all(["td", "th"])
-    target_vcol_map = build_visual_col_mapping(rows, target_row_index)
-
-    for idx, target_start_vcol in enumerate(target_vcol_map):
-        if target_start_vcol > start_vcol:
-            target_cells[idx].insert_before(cell)
-            return
-
-    target_row.append(cell)
-
-
-def _carry_rowspan_structure_to_next_row(rows, row_idx: int) -> None:
-    """下沉空白结构占位单元格，避免删除当前行后破坏后续列对齐。"""
-    next_row_idx = row_idx + 1
-    if next_row_idx >= len(rows):
-        return
-
-    current_row = rows[row_idx]
-    current_cells = current_row.find_all(["td", "th"])
-    current_vcol_map = build_visual_col_mapping(rows, row_idx)
-    carried_cells = []
-
-    for cell, start_vcol in zip(current_cells, current_vcol_map):
-        rowspan = int(cell.get("rowspan", 1))
-        if rowspan <= 1 or _cell_has_semantic_content(cell):
-            continue
-
-        carried_cell = deepcopy(cell)
-        new_rowspan = rowspan - 1
-        if new_rowspan > 1:
-            carried_cell["rowspan"] = str(new_rowspan)
+def _collect_cell_edge(cell, from_end, parts):
+    """只在整段可穿过时返回 True，嵌套对象也会截断外层遍历。"""
+    if cell is None or cell.get("data-block-type") in {"equation", "code", "code_body", "algorithm", "algorithm_body"}:
+        return False
+    children = reversed(cell.contents) if from_end else iter(cell.contents)
+    for child in children:
+        if type(child) is NavigableString:
+            if child:
+                parts.append((str(child), child))
+        elif isinstance(child, Tag) and child.name in _CELL_TEXT_INLINE_TAGS:
+            if not _collect_cell_edge(child, from_end, parts):
+                return False
         else:
-            carried_cell.attrs.pop("rowspan", None)
-        carried_cells.append((start_vcol, carried_cell))
+            return False
+    return True
 
-    for start_vcol, carried_cell in sorted(carried_cells, key=lambda item: item[0], reverse=True):
-        _insert_cell_before_visual_column(rows, next_row_idx, start_vcol, carried_cell)
+
+def _cell_boundary_text(cell, *, from_end: bool) -> tuple[str, NavigableString | None]:
+    parts = []
+    _collect_cell_edge(cell, from_end, parts)
+    edge = parts[0][1] if parts else None
+    if from_end:
+        parts.reverse()
+    return "".join(text for text, _ in parts), edge
+
+
+def _append_merged_cell_content(target, source) -> None:
+    previous, last_node = _cell_boundary_text(target, from_end=True)
+    current, _ = _cell_boundary_text(source, from_end=False)
+    if previous and current and not previous[-1].isspace() and not current[0].isspace():
+        if continues_cell(previous, current):
+            processed, separator = previous.removesuffix("\u00ad"), ""
+        else:
+            processed, separator = resolve_text_line_boundary(previous, next_content=current)
+        if last_node is not None and processed == previous[:-1] and (previous.endswith("\u00ad") or is_hyphen_at_line_end(previous)):
+            last_node.replace_with(NavigableString(str(last_node)[:-1]))
+        if separator:
+            target.append(NavigableString(separator))
+    for child in list(source.children):
+        target.append(child.extract())
 
 
 def _apply_cell_merge(
@@ -784,76 +841,62 @@ def _apply_cell_merge(
     current_state: TableMergeState,
     header_count: int,
 ) -> None:
-    """应用 cell_merge 语义合并。
-
-    当 cell_merge 中的值为 1 时，将下表第一数据行对应单元格的内容
-    追加到上表最后一行对应单元格中。全部为 1 时删除该数据行，
-    混合时清空已合并单元格的内容但保留行。
-
-    cell_merge 按视觉列索引对齐，通过构建视觉列映射来正确匹配
-    两个表格中可能因 rowspan 而具有不同 <td> 元素数量的行。
-    """
-    cell_merge = current_state.owner_block.get("cell_merge")
-    if not cell_merge:
+    """按视觉列范围连接续页单元格，保留未标记的独立空格。"""
+    flags = current_state.owner_block.get("cell_merge")
+    rows1, rows2 = previous_state.rows, current_state.rows
+    if not flags or not rows1 or header_count >= len(rows2):
         return
 
-    rows2 = current_state.rows
-    if header_count >= len(rows2):
+    last = len(rows1) - 1
+    previous_columns, _ = _scan_row_visual_sources(rows1, last)
+    next_columns, _ = _scan_row_visual_sources(
+        rows2[header_count:], 0, previous_state.tail_occupied
+    )
+    first_row = rows2[header_count]
+    transferred = False
+    source = first_row.find_all(["td", "th"])
+
+    for start, marker in sorted(next_columns.items()):
+        if marker[0] != 0 or next_columns.get(start - 1) == marker:
+            continue
+        cell = source[marker[1]]
+        end = start + int(cell.get("colspan", 1))
+        target_marker = previous_columns.get(start)
+        if (
+            end > len(flags)
+            or not all(flag == 1 for flag in flags[start:end])
+            or any(next_columns.get(col) != marker for col in range(start, end))
+            or target_marker is None
+            or previous_columns.get(start - 1) == target_marker
+            or previous_columns.get(end) == target_marker
+            or any(previous_columns.get(col) != target_marker for col in range(start, end))
+        ):
+            continue
+        target_row, target_index = target_marker
+        target = rows1[target_row].find_all(["td", "th"])[target_index]
+        if _cell_has_semantic_content(cell):
+            _append_merged_cell_content(target, cell)
+        # 目标可能起始于上一页更早的一行，跨度按整张表的行号计算。
+        target["rowspan"] = str(len(rows1) + int(cell.get("rowspan", 1)) - target_row)
+        cell.extract()
+        transferred = True
+
+    if not transferred:
         return
-    if not previous_state.rows:
-        return
-
-    first_data_row = rows2[header_count]
-    last_row = previous_state.rows[-1]
-
-    cells1 = last_row.find_all(["td", "th"])
-    cells2 = first_data_row.find_all(["td", "th"])
-
-    # 构建视觉列到单元格索引的映射
-    last_row_idx = len(previous_state.rows) - 1
-    vcol_map1 = build_visual_col_mapping(previous_state.rows, last_row_idx)
-    vcol_map2 = build_visual_col_mapping(rows2, header_count)
-
-    # 构建视觉列 -> 单元格索引的反向映射（展开 colspan）
-    vcol_to_cell1: dict[int, int] = {}
-    for ci, start_vcol in enumerate(vcol_map1):
-        colspan = int(cells1[ci].get("colspan", 1))
-        for c in range(start_vcol, start_vcol + colspan):
-            vcol_to_cell1[c] = ci
-    vcol_to_cell2: dict[int, int] = {}
-    for ci, start_vcol in enumerate(vcol_map2):
-        colspan = int(cells2[ci].get("colspan", 1))
-        for c in range(start_vcol, start_vcol + colspan):
-            vcol_to_cell2[c] = ci
-
-    # 按唯一 (src_cell_idx, dst_cell_idx) 对执行一次转移，避免 colspan 重复处理
-    transferred_pairs: set[tuple[int, int]] = set()
-    for vi, merge_flag in enumerate(cell_merge):
-        if merge_flag == 1:
-            ci1 = vcol_to_cell1.get(vi)
-            ci2 = vcol_to_cell2.get(vi)
-            if ci1 is not None and ci2 is not None:
-                pair = (ci1, ci2)
-                if pair not in transferred_pairs:
-                    for child in list(cells2[ci2].children):
-                        cells1[ci1].append(child.extract())
-                    transferred_pairs.add(pair)
-
-    # 只清空确实成功转移过的源单元格
-    cleared_ci2: set[int] = set()
-    for vi, merge_flag in enumerate(cell_merge):
-        if merge_flag == 1:
-            ci1 = vcol_to_cell1.get(vi)
-            ci2 = vcol_to_cell2.get(vi)
-            if ci1 is not None and ci2 is not None and ci2 not in cleared_ci2:
-                cells2[ci2].clear()
-                cleared_ci2.add(ci2)
-
-    if not _row_has_semantic_content(first_data_row):
-        _carry_rowspan_structure_to_next_row(rows2, header_count)
-        first_data_row.extract()
-        if first_data_row in rows2:
-            rows2.remove(first_data_row)
+    if not first_row.find_all(["td", "th"], recursive=False):
+        # 整行均被消费才删除；穿过该行的所有上一页单元格都少跨一行。
+        for row, index in set(previous_columns.values()):
+            target = rows1[row].find_all(["td", "th"])[index]
+            rowspan = int(target.get("rowspan", 1))
+            if row + rowspan <= len(rows1):
+                continue
+            if rowspan > 2:
+                target["rowspan"] = str(rowspan - 1)
+            else:
+                target.attrs.pop("rowspan", None)
+        first_row.extract()
+        rows2.pop(header_count)
+    _refresh_table_state_metrics(previous_state)
 
 
 def _infer_sparse_continuation_cell_merge(
@@ -912,8 +955,11 @@ def _infer_sparse_continuation_cell_merge(
         return None
 
     flags = [0] * previous_state.total_cols
-    for col in populated:
-        if col < len(flags):
+    # 已确认是续行时，列对齐的空白占位也随续行合并。
+    for col, cell in continuation_map.items():
+        if col < len(flags) and (col in populated or (
+            col in previous_map and not _cell_has_semantic_content(cell)
+        )):
             flags[col] = 1
     return flags
 
@@ -931,6 +977,7 @@ def perform_table_merge(
     rows1 = previous_state.rows
     rows2 = current_state.rows
 
+    same_grid = previous_state.total_cols == current_state.total_cols
     previous_adjusted = False
 
     if rows1 and rows2 and header_count < len(rows2):
@@ -939,7 +986,8 @@ def perform_table_merge(
         table_cols1 = previous_state.total_cols
         table_cols2 = current_state.total_cols
 
-        if table_cols1 > table_cols2:
+        if table_cols1 > table_cols2 and not _align_rendered_column_grid(
+                current_state, previous_state, header_count, len(rows1)-1):
             reference_structure = [
                 int(cell.get("colspan", 1)) for cell in last_row1.find_all(["td", "th"])
             ]
@@ -954,7 +1002,8 @@ def perform_table_merge(
                 table_cols1,
                 first_data_row2,
             )
-        elif table_cols2 > table_cols1:
+        elif table_cols2 > table_cols1 and not _align_rendered_column_grid(
+                previous_state, current_state, len(rows1)-1, header_count):
             reference_structure = [
                 int(cell.get("colspan", 1)) for cell in first_data_row2.find_all(["td", "th"])
             ]
@@ -993,7 +1042,20 @@ def perform_table_merge(
 
     previous_state.rows.extend(merged_rows)
 
-    if merged_rows:
+    # Header expansion removes all spans originating in repeated headers.
+    # Reuse unchanged row metrics only when no cells cross the join.
+    if (
+        merged_rows and same_grid and not previous_state.tail_occupied
+        and not current_state.owner_block.get("cell_merge")
+    ):
+        previous_state.row_effective_cols.extend(current_state.row_effective_cols[header_count:])
+        last = current_state.last_data_row_metrics
+        if last is not None and last.row_idx >= header_count:
+            previous_state.last_data_row_metrics = replace(
+                last, row_idx=append_start_idx + last.row_idx - header_count
+            )
+        previous_state.tail_occupied = deepcopy(current_state.tail_occupied)
+    elif merged_rows:
         appended_scan = _scan_rows(
             merged_rows,
             initial_occupied=previous_state.tail_occupied,
@@ -1019,7 +1081,6 @@ def perform_table_merge(
 def merge_table(page_info_list):
     """合并跨页表格."""
     state_cache: dict[int, TableMergeState] = {}
-    merged_away_blocks: set[int] = set()
 
     for page_idx in range(len(page_info_list) - 1, -1, -1):
         if page_idx == 0:
@@ -1065,11 +1126,13 @@ def merge_table(page_info_list):
             post_table_caption_blocks,
         )
 
-        merged_away_blocks.add(id(current_table_block))
+        # Reverse traversal never revisits this page. Its rows now belong to
+        # previous_state, so retaining all suffixes would cost quadratic space.
+        state_cache.pop(id(current_table_block))
         for block in current_table_block["blocks"]:
             block["lines"] = []
             block[SplitFlag.LINES_DELETED] = True
 
     for state in state_cache.values():
-        if state.dirty and id(state.owner_block) not in merged_away_blocks:
+        if state.dirty:
             _serialize_table_state_html(state)

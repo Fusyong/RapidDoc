@@ -2,6 +2,7 @@
 import re
 from ctypes import byref, c_int, create_string_buffer
 from io import BytesIO
+from math import ceil
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
@@ -12,6 +13,7 @@ from rapid_doc.utils.pdfium_guard import (
     close_pdfium_document,
     open_pdfium_document,
     pdfium_guard,
+    rewrite_pdf_bytes_with_pdfium,
 )
 
 MAX_SAMPLE_PAGES = 10
@@ -93,11 +95,23 @@ def _is_disallowed_control_unicode(unicode_code: int) -> bool:
     )
 
 
-def classify(pdf_bytes):
+def _has_widespread_sampled_page_issue(text_samples, is_bad_page) -> bool:
+    """Require a page-local defect on at least half the sampled pages."""
+    if not text_samples:
+        return False
+
+    required_pages = (
+        1 if len(text_samples) == 1 else max(2, ceil(len(text_samples) / 2))
+    )
+    return sum(bool(is_bad_page(sample)) for sample in text_samples) >= required_pages
+
+
+def classify(pdf_bytes, *, page_index=None):
     """
     Fast PDF classification path.
 
     The path uses pdfium + pypdf to detect text PDFs and garbled PDFs.
+    When page_index is supplied, apply the same evidence checks to that page.
 
     Returns:
         "txt" if the PDF can be parsed as text, otherwise "ocr".
@@ -112,7 +126,10 @@ def classify(pdf_bytes):
             if page_count == 0:
                 return "ocr"
 
-            page_indices = get_sample_page_indices(page_count, MAX_SAMPLE_PAGES)
+            page_indices = (
+                get_sample_page_indices(page_count, MAX_SAMPLE_PAGES)
+                if page_index is None else [page_index]
+            )
             if not page_indices:
                 return "ocr"
 
@@ -120,19 +137,28 @@ def classify(pdf_bytes):
                 pdf,
                 page_indices,
             )
-            if extreme_page_index is not None:
+            text_samples = _collect_pdfium_text_samples(pdf, page_indices)
+            if extreme_page_index is not None and any(
+                sample["page_index"] == extreme_page_index
+                and len(sample["cleaned_text"]) < CHARS_THRESHOLD
+                for sample in text_samples
+            ):
                 logger.debug(
                     "Classify PDF as OCR due to extreme sampled-page aspect ratio: "
                     f"page={extreme_page_index + 1}, ratio={extreme_ratio:.2f}"
                 )
                 return "ocr"
 
-            text_samples = _collect_pdfium_text_samples(pdf, page_indices)
-            avg_cleaned_chars_per_page = _get_avg_cleaned_chars_per_page_from_samples(
-                text_samples
-            )
-            if avg_cleaned_chars_per_page < CHARS_THRESHOLD:
-                return "ocr"
+            for sample in text_samples:
+                if len(sample["cleaned_text"]) >= CHARS_THRESHOLD:
+                    continue
+                reason = _sparse_page_ocr_reason(pdf, sample)
+                if reason is not None:
+                    logger.debug(
+                        "Classify PDF as OCR due to sparse sampled-page evidence: "
+                        f"page={sample['page_index'] + 1}, reason={reason}"
+                    )
+                    return "ocr"
 
             unicode_map_error_signal = _get_unicode_map_error_signal_from_samples(
                 text_samples
@@ -140,6 +166,14 @@ def classify(pdf_bytes):
             if (
                 unicode_map_error_signal["unicode_map_error_ratio"]
                 >= UNICODE_MAP_ERROR_RATIO_THRESHOLD
+                and _has_widespread_sampled_page_issue(
+                    text_samples,
+                    lambda sample: (
+                        sample["char_count"] > 0
+                        and sample["unicode_map_error_count"] / sample["char_count"]
+                        >= UNICODE_MAP_ERROR_RATIO_THRESHOLD
+                    ),
+                )
             ):
                 logger.debug(
                     "Classify PDF as OCR due to PDFium Unicode map errors: "
@@ -159,12 +193,15 @@ def classify(pdf_bytes):
             )
             if cid_font_usage_signal["triggered"]:
                 logger.debug(
-                    "Classify PDF as OCR due to high CID font usage without ToUnicode: "
+                    "Classify PDF as OCR due to observed CID font decoding defects "
+                    "without ToUnicode: "
                     f"page={cid_font_usage_signal['page_index'] + 1}, "
                     f"fonts={cid_font_usage_signal['font_names']}, "
                     f"chars={cid_font_usage_signal['cid_font_char_count']}, "
                     f"total={cid_font_usage_signal['total_chars']}, "
-                    f"ratio={cid_font_usage_signal['cid_font_usage_ratio']:.4f}"
+                    f"ratio={cid_font_usage_signal['cid_font_usage_ratio']:.4f}, "
+                    f"map_error_ratio={cid_font_usage_signal['unicode_map_error_ratio']:.4f}, "
+                    f"abnormal_ratio={cid_font_usage_signal['abnormal_ratio']:.4f}"
                 )
                 return "ocr"
 
@@ -197,6 +234,19 @@ def classify(pdf_bytes):
             if (
                 total_chars >= TEXT_QUALITY_MIN_CHARS
                 and abnormal_ratio >= TEXT_QUALITY_BAD_THRESHOLD
+                and _has_widespread_sampled_page_issue(
+                    text_samples,
+                    lambda sample: (
+                        sample["char_count"] > 0
+                        and (
+                            sample["null_char_count"]
+                            + sample["replacement_char_count"]
+                            + sample["control_char_count"]
+                            + sample["private_use_char_count"]
+                        ) / sample["char_count"]
+                        >= TEXT_QUALITY_BAD_THRESHOLD
+                    ),
+                )
             ):
                 return "ocr"
 
@@ -231,7 +281,12 @@ def classify(pdf_bytes):
             ascii_punct_signal = _get_sampled_ascii_punct_signal_from_samples(
                 text_samples
             )
-            if ascii_punct_signal["triggered"]:
+            if ascii_punct_signal["triggered"] and _has_widespread_sampled_page_issue(
+                text_samples,
+                lambda sample: _get_sampled_ascii_punct_signal_from_samples(
+                    [sample]
+                )["triggered"],
+            ):
                 logger.debug(
                     "Classify PDF as OCR due to suspicious sampled-page ASCII punctuation "
                     f"text: page={ascii_punct_signal['page_index'] + 1}, "
@@ -250,6 +305,28 @@ def classify(pdf_bytes):
                 pdf,
                 page_indices,
             )
+            if high_image_coverage_ratio > 0:
+                from rapid_doc.utils.pdf_image_text_probe import image_backed_text_signal
+
+                for page_index in page_indices:
+                    page = None
+                    try:
+                        page = pdf[page_index]
+                        signal = image_backed_text_signal(
+                            page, _get_pdfium_page_object_bounds,
+                            min_chars=CHARS_THRESHOLD,
+                            min_coverage=HIGH_IMAGE_COVERAGE_THRESHOLD,
+                        )
+                        if signal['image_backed_ocr']:
+                            logger.debug(
+                                'Classify PDF as OCR because native text over page images '
+                                f'is not painted: page={page_index + 1}, '
+                                f"unpainted_chars={signal['unpainted_chars']}, "
+                                f"candidate_chars={signal['candidate_chars']}"
+                            )
+                            return 'ocr'
+                    finally:
+                        close_pdfium_child(page)
             if high_image_coverage_ratio >= HIGH_IMAGE_COVERAGE_THRESHOLD:
                 logger.debug(
                     "Keep PDF as text despite high sampled-page image coverage "
@@ -265,6 +342,44 @@ def classify(pdf_bytes):
         close_pdfium_document(pdf)
 
     return "txt"
+
+
+def _sparse_page_ocr_reason(pdf_doc, sample):
+    """Low text count requires decoding or visual evidence before choosing OCR."""
+    quality = _get_text_quality_signal_from_samples([sample])
+    if quality["abnormal_ratio"] >= TEXT_QUALITY_BAD_THRESHOLD:
+        return "unreliable sparse text"
+    if (sample["char_count"] > 0
+            and sample["unicode_map_error_count"] / sample["char_count"] >= UNICODE_MAP_ERROR_RATIO_THRESHOLD):
+        return "sparse text Unicode mapping errors"
+
+    from rapid_doc.utils.pdf_image_text_probe import _area, _intersect, _union_area
+
+    page = None
+    try:
+        page = pdf_doc[sample["page_index"]]
+        frame = page.get_bbox()
+        images = []
+        has_content = False
+        # Textless pages also inspect vector objects: outlined text still needs
+        # OCR, whereas genuinely empty pages should not condemn a text document.
+        filters = [pdfium_c.FPDF_PAGEOBJ_IMAGE] if sample["cleaned_text"] else None
+        for obj in page.get_objects(filter=filters, max_depth=3):
+            try:
+                box = _intersect(_get_pdfium_page_object_bounds(obj), frame)
+                if _area(box):
+                    has_content = True
+                    if pdfium_c.FPDFPageObj_GetType(obj.raw) == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+                        images.append(box)
+            finally:
+                close_pdfium_child(obj)
+        if _area(frame) and _union_area(images) / _area(frame) >= HIGH_IMAGE_COVERAGE_THRESHOLD:
+            return "large page image with insufficient native text"
+        if not sample["cleaned_text"] and has_content:
+            return "nonempty page without extractable text"
+    finally:
+        close_pdfium_child(page)
+    return None
 
 
 def get_sample_page_indices(page_count: int, max_pages: int = MAX_SAMPLE_PAGES):
@@ -337,6 +452,8 @@ def _collect_pdfium_text_sample_from_page(page_index, page):
         non_generated_char_count = 0
         font_non_generated_char_counts = {}
         font_non_generated_cjk_char_counts = {}
+        font_non_generated_unicode_map_error_counts = {}
+        font_non_generated_abnormal_char_counts = {}
 
         for char_index in range(char_count):
             unicode_code = pdfium_c.FPDFText_GetUnicode(text_page, char_index)
@@ -352,7 +469,10 @@ def _collect_pdfium_text_sample_from_page(page_index, page):
             elif _PRIVATE_USE_AREA_START <= unicode_code <= _PRIVATE_USE_AREA_END:
                 private_use_char_count += 1
 
-            if pdfium_c.FPDFText_HasUnicodeMapError(text_page, char_index):
+            has_unicode_map_error = bool(
+                pdfium_c.FPDFText_HasUnicodeMapError(text_page, char_index)
+            )
+            if has_unicode_map_error:
                 unicode_map_error_count += 1
 
             font_name = _normalize_pdf_font_name(
@@ -364,6 +484,18 @@ def _collect_pdfium_text_sample_from_page(page_index, page):
                     font_non_generated_char_counts[font_name] = (
                         font_non_generated_char_counts.get(font_name, 0) + 1
                     )
+                    if has_unicode_map_error:
+                        font_non_generated_unicode_map_error_counts[font_name] = (
+                            font_non_generated_unicode_map_error_counts.get(font_name, 0) + 1
+                        )
+                    if (
+                        unicode_code in (0, 0xFFFD)
+                        or _is_disallowed_control_unicode(unicode_code)
+                        or _PRIVATE_USE_AREA_START <= unicode_code <= _PRIVATE_USE_AREA_END
+                    ):
+                        font_non_generated_abnormal_char_counts[font_name] = (
+                            font_non_generated_abnormal_char_counts.get(font_name, 0) + 1
+                        )
                     if _is_cjk_unicode_code(unicode_code):
                         font_non_generated_cjk_char_counts[font_name] = (
                             font_non_generated_cjk_char_counts.get(font_name, 0) + 1
@@ -385,6 +517,10 @@ def _collect_pdfium_text_sample_from_page(page_index, page):
             "font_non_generated_cjk_char_counts": (
                 font_non_generated_cjk_char_counts
             ),
+            "font_non_generated_unicode_map_error_counts": (
+                font_non_generated_unicode_map_error_counts
+            ),
+            "font_non_generated_abnormal_char_counts": font_non_generated_abnormal_char_counts,
         }
     finally:
         close_pdfium_child(text_page)
@@ -603,7 +739,7 @@ def _get_pdfium_char_font_name(text_page, char_index: int) -> str:
 
 
 def _get_cid_font_usage_signal_from_samples(text_samples, cid_font_signal):
-    """基于 PDFium 字符级字体名统计可疑 CID 字体在抽样页中的真实使用比例。"""
+    """缺映射仅作为风险：同一 CID 字体须有足量使用及实际解码缺陷才转 OCR。"""
     best_signal = {
         "triggered": False,
         "page_index": None,
@@ -611,6 +747,8 @@ def _get_cid_font_usage_signal_from_samples(text_samples, cid_font_signal):
         "cid_font_char_count": 0,
         "total_chars": 0,
         "cid_font_usage_ratio": 0.0,
+        "unicode_map_error_ratio": 0.0,
+        "abnormal_ratio": 0.0,
     }
     if not cid_font_signal or not cid_font_signal.get("triggered"):
         return best_signal
@@ -626,40 +764,51 @@ def _get_cid_font_usage_signal_from_samples(text_samples, cid_font_signal):
         if not cid_font_names:
             continue
 
-        total_chars = text_sample["char_count"]
+        total_chars = text_sample.get("non_generated_char_count", 0)
         if total_chars <= 0:
             continue
 
-        font_name_counts = text_sample.get("font_name_counts") or {}
-        matched_font_names = cid_font_names.intersection(font_name_counts)
-        cid_font_char_count = sum(
-            font_name_counts[font_name] for font_name in matched_font_names
-        )
+        font_name_counts = text_sample.get("font_non_generated_char_counts") or {}
+        map_errors = text_sample.get("font_non_generated_unicode_map_error_counts") or {}
+        abnormal_chars = text_sample.get("font_non_generated_abnormal_char_counts") or {}
+        # Evaluate fonts separately: readable fonts cannot dilute a defective one,
+        # and defects in unrelated fonts cannot condemn a readable CID font.
+        for font_name in sorted(cid_font_names.intersection(font_name_counts)):
+            cid_font_char_count = font_name_counts[font_name]
+            if cid_font_char_count <= 0:
+                continue
+            cid_font_usage_ratio = cid_font_char_count / total_chars
+            map_error_ratio = map_errors.get(font_name, 0) / cid_font_char_count
+            abnormal_ratio = abnormal_chars.get(font_name, 0) / cid_font_char_count
+            signal = {
+                "triggered": False,
+                "page_index": page_index,
+                "font_names": [font_name],
+                "cid_font_char_count": cid_font_char_count,
+                "total_chars": total_chars,
+                "cid_font_usage_ratio": cid_font_usage_ratio,
+                "unicode_map_error_ratio": map_error_ratio,
+                "abnormal_ratio": abnormal_ratio,
+            }
+            if (
+                cid_font_char_count >= CID_FONT_USAGE_COUNT_THRESHOLD
+                and cid_font_usage_ratio >= CID_FONT_USAGE_RATIO_THRESHOLD
+                and (
+                    map_error_ratio >= UNICODE_MAP_ERROR_RATIO_THRESHOLD
+                    or abnormal_ratio >= TEXT_QUALITY_BAD_THRESHOLD
+                )
+            ):
+                signal["triggered"] = True
+                return signal
 
-        cid_font_usage_ratio = cid_font_char_count / total_chars
-        signal = {
-            "triggered": False,
-            "page_index": page_index,
-            "font_names": sorted(matched_font_names),
-            "cid_font_char_count": cid_font_char_count,
-            "total_chars": total_chars,
-            "cid_font_usage_ratio": cid_font_usage_ratio,
-        }
-        if (
-            cid_font_char_count >= CID_FONT_USAGE_COUNT_THRESHOLD
-            and cid_font_usage_ratio >= CID_FONT_USAGE_RATIO_THRESHOLD
-        ):
-            signal["triggered"] = True
-            return signal
-
-        if (
-            signal["cid_font_usage_ratio"],
-            signal["cid_font_char_count"],
-        ) > (
-            best_signal["cid_font_usage_ratio"],
-            best_signal["cid_font_char_count"],
-        ):
-            best_signal = signal
+            if (
+                signal["cid_font_usage_ratio"],
+                signal["cid_font_char_count"],
+            ) > (
+                best_signal["cid_font_usage_ratio"],
+                best_signal["cid_font_char_count"],
+            ):
+                best_signal = signal
 
     return best_signal
 
@@ -1133,7 +1282,46 @@ def _get_pdfium_page_object_bounds(page_object):
     raise AttributeError("PDFium page object does not expose bounds")
 
 
+def classify_pdf_by_page_chunks(pdf_bytes, pages_per_chunk: int):
+    """按固定页数切分 PDF，并返回每段原始页码范围及分类结果。"""
+    if not isinstance(pages_per_chunk, int) or isinstance(pages_per_chunk, bool):
+        raise TypeError("pages_per_chunk must be an integer")
+    if pages_per_chunk <= 0:
+        raise ValueError("pages_per_chunk must be greater than 0")
+
+    pdf = None
+    try:
+        with pdfium_guard():
+            pdf = open_pdfium_document(pdfium.PdfDocument, pdf_bytes)
+            page_count = len(pdf)
+    finally:
+        close_pdfium_document(pdf)
+
+    results = []
+    for start_page_id in range(0, page_count, pages_per_chunk):
+        end_page_id = min(start_page_id + pages_per_chunk, page_count) - 1
+        chunk_bytes = rewrite_pdf_bytes_with_pdfium(
+            pdf_bytes,
+            start_page_id=start_page_id,
+            end_page_id=end_page_id,
+        )
+        result = classify(chunk_bytes)
+        results.append(
+            {
+                "start_page": start_page_id + 1,
+                "end_page": end_page_id + 1,
+                "result": result,
+            }
+        )
+
+    return results
+
 if __name__ == "__main__":
-    with open("/Users/myhloli/pdf/luanma2x10.pdf", "rb") as f:
+    with open(r"D:\file\text-pdf\xxx.pdf", "rb") as f:
         p_bytes = f.read()
-        logger.info(f"PDF classify result: {classify(p_bytes)}")
+
+    for chunk in classify_pdf_by_page_chunks(p_bytes, pages_per_chunk=64):
+        logger.info(
+            f"PDF pages {chunk['start_page']}-{chunk['end_page']} "
+            f"classify result: {chunk['result']}"
+        )
