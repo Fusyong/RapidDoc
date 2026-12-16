@@ -59,8 +59,13 @@ python gui_ah21.py
 
 ### 前提
 
-- 已在仓库根目录建好 `.venv`，且依赖安装完整（能正常跑 `gui_ah21.py`）。
-- 使用 **Windows PowerShell**，在仓库根目录执行。
+- 已在仓库根目录建好 `.venv`，并安装当前版本依赖（上游不再提供 `requirements.txt`）：
+
+```text
+.\.venv\Scripts\python.exe -m pip install -e ".[cpu]"
+```
+
+- 使用 **Windows PowerShell**，在仓库根目录执行。脚本会先试着导入 `gui_ah21`，导入失败就不会开始复制。
 
 ### 完整构建（首次或依赖有变）
 
@@ -163,3 +168,25 @@ Compress-Archive -Path .\output_portable_ah21\* -DestinationPath .\RapidDoc_ah21
 
 **重新打包后对方仍是旧版**  
 确认压缩的是最新的 `output_portable_ah21`；改代码后至少执行过带或不带 `-SkipPipInstall` 的构建脚本。
+
+---
+
+## 八、不带 Python 的 Go 版
+
+`ah21_go` 用官方 Go SDK 做解析，界面和 Python 版一样：选文件、method（auto/txt/ocr）、lang。写出的 Markdown 带 `<!-- page N -->` 和脚注，PDF 会多一个可检索的文字层 `*_layered.pdf`。运行打包后的程序不需要 Python。
+
+命令行：
+
+```text
+ah21_go\bin\rapiddoc-ah21.exe -output D:\out -method auto -lang ch 书.pdf
+```
+
+不带参数则打开窗口。首次运行会从 GitHub 下载原生库，并按 Rust SDK 的规则下载模型，需要联网。模型目录可用环境变量 `RAPID_MODELS_DIR` 或 `RAPIDDOC_MODEL_DIR`。中文字体用 `AH21_CJK_FONT`，否则依次试黑体、宋体、微软雅黑。
+
+本机编译需要 Go 和 MinGW（`CGO_ENABLED=1`）。GCC 15 默认写出 bigobj，Go 的 cgo 读不了。先编译 `ah21_go\cmd\ccwrap`，再把 `CC` 指到这个包装程序；它会调用 PATH 里的 gcc，并把对象文件转成普通 COFF。
+
+```text
+cd ah21_go
+go test .
+go build -o bin\rapiddoc-ah21.exe .\cmd\rapiddoc-ah21
+```

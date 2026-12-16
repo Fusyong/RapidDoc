@@ -1,0 +1,3 @@
+Microsoft Visual C++ 14.52.37029.0 x86_64 runtime files are redistributed unchanged from the Visual Studio REDIST directory under the publisher's Visual Studio license.
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
+ORT is a derived 1.24.4 binary: only its embedded activation manifest was removed; the executable .text section is unchanged. Microsoft's ORT signature does not apply to the derived DLL. See licenses/ort for ORT terms and notices.

@@ -12,6 +12,8 @@
   3. Copy runtime sources into app\
   4. Create models\, copy RapidDoc_ah21.bat
 
+  Dependencies come from pyproject.toml, not requirements.txt:
+    .venv\Scripts\python.exe -m pip install -e ".[cpu]"
   Upstream sync: keep only *ah21* files; do not PR ah21 customizations upstream.
 
 .PARAMETER SkipPipInstall
@@ -58,6 +60,11 @@ if (-not (Test-Path $BasePythonExe)) {
     throw "Base Python missing: $BasePythonExe"
 }
 Write-Host "==> Base Python: $BasePythonHome"
+Write-Host "==> Checking that .venv can import the ah21 GUI"
+& $VenvPython -c "import demo_ah21, gui_ah21"
+if ($LASTEXITCODE -ne 0) {
+    throw "Import check failed. From the repo root run: .\.venv\Scripts\python.exe -m pip install -e `".[cpu]`""
+}
 
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
 
