@@ -13,15 +13,36 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from demo_ah21 import parse_doc
+from demo_ah21 import (
+    docx_suffixes,
+    image_suffixes,
+    office_suffixes,
+    parse_doc,
+    pdf_suffixes,
+    pptx_suffixes,
+    supported_extensions,
+    xlsx_suffixes,
+)
 
 METHODS = ("auto", "txt", "ocr")
 LANGS = ("ch", "chinese_cht", "en", "korean", "japan", "ta", "te", "ka")
 
+
+def _glob(suffixes: list[str]) -> str:
+    return " ".join(f"*.{name}" for name in suffixes)
+
+
+# 与上游 read_fn 一致，并带上 Windows 常见的 .tif。
+_IMAGE_SUFFIXES = [*image_suffixes, "tif"]
+_ALL_SUFFIXES = [*pdf_suffixes, *_IMAGE_SUFFIXES, *office_suffixes]
+
 FILE_TYPES = [
-    ("文档 / 图片", "*.pdf *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp"),
-    ("PDF", "*.pdf"),
-    ("图片", "*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp"),
+    ("全部支持的文件", _glob(_ALL_SUFFIXES)),
+    ("PDF", _glob(pdf_suffixes)),
+    ("Word", _glob(docx_suffixes)),
+    ("PowerPoint", _glob(pptx_suffixes)),
+    ("Excel", _glob(xlsx_suffixes)),
+    ("图片", _glob(_IMAGE_SUFFIXES)),
     ("所有文件", "*.*"),
 ]
 
@@ -91,7 +112,11 @@ class Ah21App(tk.Tk):
 
         ttk.Label(
             frm,
-            text="提示：首次运行需联网下载模型，可能较久，请耐心等待；之后会快很多。",
+            text=(
+                "支持 PDF、图片，以及 Word（doc/docx）、PowerPoint（ppt/pptx）、"
+                "Excel（xls/xlsx/xlsm）。method 和 lang 只作用于 PDF 与图片；"
+                "Office 为原生解析，不生成双层 PDF。首次解析 PDF 或图片需联网下载模型。"
+            ),
             wraplength=600,
             foreground="#555555",
         ).pack(fill=tk.X, **pad)
@@ -135,7 +160,16 @@ class Ah21App(tk.Tk):
         paths = filedialog.askopenfilenames(title="选择要解析的文件", filetypes=FILE_TYPES)
         if not paths:
             return
-        self._file_paths = [Path(p) for p in paths]
+        supported = supported_extensions()
+        chosen = [Path(p) for p in paths]
+        accepted = [path for path in chosen if path.suffix.lower() in supported]
+        rejected = [path for path in chosen if path.suffix.lower() not in supported]
+        if rejected:
+            names = "\n".join(path.name for path in rejected)
+            messagebox.showwarning("提示", f"已跳过不支持的文件：\n{names}")
+        if not accepted:
+            return
+        self._file_paths = accepted
         names = "；".join(p.name for p in self._file_paths)
         self.files_var.set(f"已选 {len(self._file_paths)} 个：{names}")
         if not self.output_var.get().strip():

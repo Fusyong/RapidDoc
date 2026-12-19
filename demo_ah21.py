@@ -1,13 +1,19 @@
 # Copyright (c) Opendatalab. All rights reserved.
 """
-ah21 定制入口：在最新 RapidDoc demo 结构上，使用本地 ah21 模块：
-- layered_pdf_pypdf_ah21（双层 PDF，支持 CJK 字体 / ignore block types）
-- pipeline_middle_json_mkcontent_ah21（脚注 / 页码）
-并额外支持 lang、f_create_layered_pdf 等参数。
+ah21 定制入口：对齐当前官方 demo/demo.py 与 RapidDoc 的管线调用。
+
+保留的 ah21 行为：
+- layered_pdf_pypdf_ah21：双层 PDF，支持 CJK 字体和忽略指定 block
+- 输出目录不按 parse_method 再套一层
+- lang、页码标记、脚注、图片内文字（image_config.ocr_enable）
+
+脚注和页码已经写进上游 pipeline_middle_json_mkcontent.union_make，
+这里直接调用上游函数，并传入 include_footnotes / include_page_numbers。
 """
 import copy
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from dotenv import load_dotenv
@@ -15,9 +21,9 @@ from dotenv import load_dotenv
 load_dotenv()
 # ============== 设备配置 ==============
 # 使用默认 GPU（cuda:0）
-# os.environ['MINERU_DEVICE_MODE'] = "cuda"
+# os.environ['RAPID_DOC_DEVICE_MODE'] = "cuda"
 # # 或指定 GPU 编号，例如使用第二块 GPU（cuda:1）
-# os.environ['MINERU_DEVICE_MODE'] = "cuda:1"
+# os.environ['RAPID_DOC_DEVICE_MODE'] = "cuda:1"
 # os.environ['MINERU_LAYOUT_ORIGINAL_IMAGE'] = "true"
 # 是否启用图片方向矫正，开启后，可以自动识别并矫正 90°、270°的图片
 # os.environ['USE_DOC_ORIENTATION_CLASSIFY'] = "true"
@@ -31,7 +37,20 @@ from rapid_doc.utils.layered_pdf_pypdf_ah21 import create_layered_searchable_pdf
 from rapid_doc.utils.enum_class import MakeMode
 from rapid_doc.utils.config_reader import get_processing_window_size
 from rapid_doc.utils.guess_suffix_or_lang import guess_suffix_by_bytes
-from rapid_doc.cli.common import convert_pdf_bytes_to_bytes_by_pypdfium2, read_fn, office_suffixes
+from rapid_doc.cli.common import (
+    convert_pdf_bytes_to_bytes_by_pypdfium2,
+    docx_suffixes,
+    image_suffixes,
+    office_suffixes,
+    pdf_suffixes,
+    pptx_suffixes,
+    prepare_env,
+    read_fn,
+    xlsx_suffixes,
+)
+
+# 上游 image_suffixes 用 tiff；Windows 上常见的 .tif 按 tiff 读。
+SUFFIX_ALIASES = {"tif": "tiff"}
 
 
 def prepare_env(output_dir, pdf_file_name, parse_method=None):
@@ -75,6 +94,41 @@ from rapid_doc.backend.office.office_middle_json_mkcontent import union_make as 
 from rapid_doc.backend.pipeline.pipeline_analyze import doc_analyze as pipeline_doc_analyze
 from rapid_doc.backend.pipeline.pipeline_middle_json_mkcontent import union_make as pipeline_union_make
 from rapid_doc.backend.pipeline.model_json_to_middle_json import result_to_middle_json as pipeline_result_to_middle_json
+
+
+def supported_extensions() -> set[str]:
+    """GUI 和命令行共用的可解析扩展名，与上游 read_fn 一致。"""
+    names = pdf_suffixes + image_suffixes + office_suffixes
+    extensions = {f".{name}" for name in names}
+    extensions.update(f".{alias}" for alias in SUFFIX_ALIASES)
+    return extensions
+
+
+def _canonical_suffix(path: Path) -> str:
+    suffix = path.suffix.lower().lstrip(".")
+    return SUFFIX_ALIASES.get(suffix, suffix)
+
+
+def _output_file_name(path: Path) -> str:
+    """PDF、图片仍用主文件名。Office 带上后缀，避免 doc 与 docx 等同名文件互相覆盖。"""
+    suffix = _canonical_suffix(path)
+    if suffix in office_suffixes:
+        return f"{path.stem}.{suffix}"
+    return path.stem
+
+
+def _read_supported(path: Path) -> bytes:
+    suffix = _canonical_suffix(path)
+    known = set(pdf_suffixes + image_suffixes + office_suffixes)
+    if suffix not in known:
+        raise ValueError(
+            f"不支持的文件类型：{path.name}。"
+            f"可解析 PDF、图片（{'/'.join(image_suffixes)}）"
+            f"和 Office（{'/'.join(office_suffixes)}）。"
+        )
+    if path.suffix.lower().lstrip(".") in SUFFIX_ALIASES:
+        return read_fn(path, file_suffix=suffix)
+    return read_fn(path)
 
 
 def _normalize_lang_list(lang: str | list[str] | None, n_docs: int) -> list[str] | None:
@@ -132,11 +186,12 @@ def do_parse(
         del pdf_bytes_list[index]
         del pdf_file_names[index]
     if not pdf_bytes_list:
-        logger.warning("No valid PDF or image files to process.")
+        if not need_remove_index:
+            logger.warning("No valid PDF or image files to process.")
         return
 
     for idx, pdf_bytes in enumerate(pdf_bytes_list):
-        if start_page_id != 0 or end_page_id is not None:
+        if start_page_id !=0 or end_page_id is not None:
             new_pdf_bytes = convert_pdf_bytes_to_bytes_by_pypdfium2(pdf_bytes, start_page_id, end_page_id)
             pdf_bytes_list[idx] = new_pdf_bytes
     pdf_pages_batch = get_processing_window_size(default=64)
@@ -239,6 +294,7 @@ def _process_pipeline_docs_in_batches(
             start_page_id=tmp_start_page_id,
             end_page_id=None,
             pdf_pages_batch=pdf_pages_batch,
+            image_config=image_config,
         )
 
         for active_idx, model_list in enumerate(infer_results):
@@ -257,8 +313,7 @@ def _process_pipeline_docs_in_batches(
                 ocr_config=ocr_config,
                 image_config=image_config,
                 batch_idx=batch_idx,
-                pdf_pages_batch=pdf_pages_batch,
-            )
+                pdf_pages_batch = pdf_pages_batch)
             if middle_json_list[original_idx] is None:
                 middle_json_list[original_idx] = tmp_middle_json
             else:
@@ -331,7 +386,7 @@ def _build_config():
         # "Rec.model_type": OCRModelType.SERVER,
 
         # 新增的自定义参数
-        # "engine_type": OCREngineType.TORCH, # 统一设置推理引擎
+        # "engine_type": OCREngineType.ONNXRUNTIME, # 统一设置推理引擎
         # "Det.rec_batch_num": 8, # Det批处理大小
 
         # 文本检测框模式：auto（默认）、txt、ocr
@@ -341,7 +396,7 @@ def _build_config():
     formula_config = {
         # "custom_model": PaddleOCRVLFormulaModel(),
         # "model_type": FormulaModelType.PP_FORMULANET_PLUS_M,
-        # "engine_type": FormulaEngineType.TORCH,
+        # "engine_type": FormulaEngineType.ONNXRUNTIME,
         # "formula_level": 1, # 公式识别等级，默认为0，全识别。1:仅识别行间公式，行内公式不识别
         # "batch_num": 1,
         # "model_dir_or_path": r"C:\ocr\models\ppmodel\formula\PP-FormulaNet_plus-S\pp_formulanet_plus_s.onnx",
@@ -355,7 +410,6 @@ def _build_config():
         # "force_ocr": False, # 表格文字，是否强制使用ocr，默认 False 根据 parse_method 来判断是否需要ocr还是从pdf中直接提取文本
         # 注：文字版pdf可以使用pypdfium2提取到表格内图片，扫描版或图片需要使用PP_DOCLAYOUT_PLUS_L/PP_DOCLAYOUTV2版面识别模型，才能识别到表格内的图片
         # "skip_text_in_image": True, # 是否跳过表格里图片中的文字（如表格单元格中嵌入的图片、图标、扫描底图等）
-        # "use_img2table": False, # 是否优先使用img2table库提取表格，需要手动安装（pip install img2table），基于opencv识别准确度不如使用模型，但是速度很快，默认关闭
 
         # "model_type": TableModelType.SLANETPLUS,
         # "model_type": TableModelType.UNET_SLANET_PLUS,  # （默认） 有线表格使用unet，无线表格使用slanet_plus
@@ -383,6 +437,8 @@ def _build_config():
 
     # 版面识别元素为图片的配置
     image_config = {
+        "ocr_enable": True,  # 将图中文字输出到图片下方的折叠区，默认关闭
+
         # "extract_original_image": True, # 是否提取原始图片（使用 pypdfium2 提取原始图片。截图可能导致清晰度降低和边界丢失，默认关闭）
         # "extract_original_image_iou_thresh": 0.5, # 是否提取原始图片和版面识别的图片，bbox重叠度，默认0.9
     }
@@ -410,7 +466,7 @@ def _process_office_doc(
 
             need_remove_index.append(i)
 
-            local_image_dir, local_md_dir = prepare_env(output_dir, pdf_file_name)
+            local_image_dir, local_md_dir = prepare_env(output_dir, pdf_file_name, f"office")
             image_writer, md_writer = FileBasedDataWriter(local_image_dir), FileBasedDataWriter(local_md_dir)
             middle_json, infer_result = office_analyze(
                 file_bytes,
@@ -588,23 +644,22 @@ def parse_doc(
 ):
     """
         Parameter description:
-        path_list: List of document paths to be parsed, can be PDF or image files.
+        path_list: 待解析文件。支持 PDF、图片，以及 doc/docx、ppt/pptx、xls/xlsx/xlsm。
         output_dir: Output directory for storing parsing results.
-        method: the method for parsing pdf:
+        method: PDF 与图片的解析方式。Office 走原生解析，不使用该参数。
             auto: Automatically determine the method based on the file type.
             txt: Use text extraction method.
             ocr: Use OCR method for image-based PDFs.
             Without method specified, 'auto' will be used by default.
-        lang: OCR/版面管线语言代码（如 ch、en）；多文件时传入与 path_list 等长的列表；None 时使用管线默认（通常为 ch）。
+        lang: OCR/版面管线语言代码（如 ch、en）；多文件时传入与 path_list 等长的列表；None 时使用管线默认（通常为 ch）。Office 不使用该参数。
     """
     try:
         file_name_list = []
         pdf_bytes_list = []
         for path in path_list:
-            file_name = str(Path(path).stem)
-            pdf_bytes = read_fn(path)
-            file_name_list.append(file_name)
-            pdf_bytes_list.append(pdf_bytes)
+            path = Path(path)
+            file_name_list.append(_output_file_name(path))
+            pdf_bytes_list.append(_read_supported(path))
         do_parse(
             output_dir=output_dir,
             pdf_file_names=file_name_list,
@@ -616,23 +671,59 @@ def parse_doc(
             f_include_page_numbers=f_include_page_numbers,
             lang=lang,
         )
-    except Exception as e:
-        logger.exception(e)
+    except Exception:
+        logger.exception(f"解析失败：{path_list}")
+        raise
 
 
-if __name__ == '__main__':
-    doc_path_list = [
-r"D:\Users\ah21\OneDrive\PDFSearchViewer\docs\参考文献\02_CYT266-2023_图书编校质量差错判定和计算方法.pdf",
-r"D:\Users\ah21\OneDrive\PDFSearchViewer\docs\参考文献\图书质量专项检查应加以完善并成为常态_熊觉.pdf",
-            ]
+def collect_files(directory: Path, suffixes: set[str]) -> list[Path]:
+    """收集目录下指定后缀的文件，递归查找。与官方 demo 相同。"""
+    if not directory.exists() or not directory.is_dir():
+        return []
+
+    return [
+        file_path
+        for file_path in directory.rglob("*")
+        if file_path.is_file() and file_path.suffix.lower() in suffixes
+    ]
+
+
+if __name__ == "__main__":
+    repo_root = Path(__file__).resolve().parent
+    demo_dir = repo_root / "demo"
+    output_dir = demo_dir / "output_ah21"
+
+    # 传入路径时只处理这些文件；否则按官方 demo 的目录收集样例。
+    # 当前仓库的 Office 样例在 demo/ms_office_docs，官方 demo.py 仍写的是 docx/pptx/xlsx。
+    if len(sys.argv) > 1:
+        doc_path_list = [Path(arg) for arg in sys.argv[1:]]
+    else:
+        image_exts = {f".{name}" for name in image_suffixes} | {".tif"}
+        office_exts = {f".{name}" for name in office_suffixes}
+        dir_suffix_map = {
+            demo_dir / "pdfs": {f".{name}" for name in pdf_suffixes},
+            demo_dir / "docx": {f".{name}" for name in docx_suffixes},
+            demo_dir / "pptx": {f".{name}" for name in pptx_suffixes},
+            demo_dir / "xlsx": {f".{name}" for name in xlsx_suffixes},
+            demo_dir / "images": image_exts,
+            demo_dir / "ms_office_docs": office_exts,
+        }
+        doc_path_list = []
+        for directory, suffixes in dir_suffix_map.items():
+            doc_path_list.extend(collect_files(directory, suffixes))
+
+    if not doc_path_list:
+        raise SystemExit("没有找到可解析文件。用法：python demo_ah21.py <文件> ...")
+
+    # 运行方式：auto / txt / ocr
+    method = "auto"
+    # 语言：ch chinese_cht en korean japan ta te ka；None 时管线默认 ch
+    lang = "ch"
     for doc_path in doc_path_list:
         start_time = time.time()
-        # 运行方式：auto/txt/ocr
-        method = "auto"
-        # 语言：ch chinese_cht en korean japan ta te ka
-        lang = None
-        doc_path = Path(doc_path)
-        # 默认输出到 PDF 同目录下的同名文件夹
-        output_dir = str(doc_path.parent)
-        parse_doc([doc_path], output_dir, method=method, lang=lang)
-        print(f"总运行时间: {time.time() - start_time}秒")
+        try:
+            parse_doc([doc_path], output_dir, method=method, lang=lang)
+        except Exception as exc:
+            print(f"{doc_path.name} 失败: {exc}")
+            continue
+        print(f"{doc_path.name} 总运行时间: {time.time() - start_time:.2f}秒")

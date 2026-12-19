@@ -41,7 +41,7 @@ python gui_ah21.py
 
 界面中可设置：
 
-- **输入文件**：PDF / 图片等  
+- **输入文件**：PDF、图片（png/jpg/jpeg/bmp/tif/tiff/webp/gif/jp2），以及 Word（doc/docx）、PowerPoint（ppt/pptx）、Excel（xls/xlsx/xlsm）。method 和 lang 只作用于 PDF 与图片。  
 - **method**：`auto` / `txt` / `ocr`  
 - **lang**：`ch` / `chinese_cht` / `en` / `korean` / `japan` / `ta` / `te` / `ka`  
 - **输出目录**：默认同输入文件所在目录  
